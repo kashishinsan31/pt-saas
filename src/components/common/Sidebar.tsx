@@ -139,7 +139,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'tests',
       label: 'Test Suite (15 Tests)',
       icon: CheckCircle2,
-      roles: ['admin', 'trainer', 'client'],
+      roles: ['admin'],
       badge: 'VERIFIER',
     },
     {

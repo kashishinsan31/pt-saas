@@ -9,8 +9,8 @@ import {
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
-import { db } from '../firebase';
-import {
+import { db } from '../firebase.ts';
+import type {
   Client,
   ClientPackage,
   PackageDefinition,
@@ -18,7 +18,7 @@ import {
   PaymentRecord,
   NotificationItem,
   AuditLogItem,
-} from '../types';
+} from '../types/index.ts';
 
 export interface StripeWebhookResult {
   received: boolean;

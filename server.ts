@@ -6,8 +6,8 @@ import {
   stripeWebhookCloudFunction,
   handleStripeWebhookPayload,
   syncStripeChargesWithFirestore,
-} from './src/server/stripeWebhookHelper.js';
-import { db } from './src/firebase.js';
+} from './src/server/stripeWebhookHelper.ts';
+import { db } from './src/firebase.ts';
 import { doc, getDoc } from 'firebase/firestore';
 
 const __filename = fileURLToPath(import.meta.url);

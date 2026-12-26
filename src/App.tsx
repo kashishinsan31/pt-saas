@@ -49,10 +49,10 @@ function MainAppContent() {
       : undefined;
 
   const renderTabContent = () => {
-    // Shared tabs for all roles
-    if (activeTab === 'tests') return <TestSuiteModule />;
+    // Admin-only System Test Suite
+    if (activeTab === 'tests' && role === 'admin') return <TestSuiteModule />;
     if (activeTab === 'calendar') return <CalendarModule />;
-    if (activeTab === 'ops') return <OperationsAutomationModule />;
+    if (activeTab === 'ops' && (role === 'admin' || role === 'trainer')) return <OperationsAutomationModule />;
 
     // Role Specific
     if (role === 'admin') {

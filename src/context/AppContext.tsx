@@ -5529,6 +5529,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       defaultCountryCode: settings.whatsappDefaultCountryCode || '971',
       phoneNumberId: settings.whatsappPhoneNumberId,
       accessToken: settings.whatsappAccessToken,
+      apiVersion: settings.whatsappApiVersion || 'v21.0',
       useTemplate: params.useTemplate,
       templateName: params.templateName,
       languageCode: params.languageCode,

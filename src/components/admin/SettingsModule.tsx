@@ -116,7 +116,13 @@ export const SettingsModule: React.FC = () => {
         }),
       });
 
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: any = {};
+      try {
+        data = rawText && rawText.trim().startsWith('{') ? JSON.parse(rawText) : {};
+      } catch {
+        data = {};
+      }
       if (res.ok && data.status === 'success') {
         setWebhookSimulateResult({
           success: true,
@@ -125,7 +131,7 @@ export const SettingsModule: React.FC = () => {
       } else {
         setWebhookSimulateResult({
           success: false,
-          message: data.message || 'Webhook simulation returned non-success response.',
+          message: data.message || 'Webhook simulation returned non-success or non-JSON response.',
         });
       }
     } catch (err: any) {
