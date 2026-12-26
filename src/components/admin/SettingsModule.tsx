@@ -437,6 +437,56 @@ export const SettingsModule: React.FC = () => {
                 </div>
               </div>
             </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
+              <div className="bg-emerald-50 p-3 rounded-xl border border-emerald-200">
+                <label className="block font-bold text-emerald-900 uppercase mb-1">UAE VAT Rate (%)</label>
+                <div className="flex items-center space-x-2">
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step="0.5"
+                    value={formSettings.vatRatePercent ?? 5}
+                    onChange={(e) =>
+                      setFormSettings({ ...formSettings, vatRatePercent: Number(e.target.value) })
+                    }
+                    className="w-20 p-2 border border-emerald-300 rounded-lg font-extrabold bg-white"
+                  />
+                  <span className="font-bold text-emerald-900">% Applied at Checkout</span>
+                </div>
+              </div>
+
+              <div className="bg-purple-50 p-3 rounded-xl border border-purple-200">
+                <label className="block font-bold text-purple-900 uppercase mb-1">Default Checkout Charges</label>
+                <div className="flex items-center space-x-2">
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={formSettings.defaultCheckoutChargeAED ?? 0}
+                    onChange={(e) =>
+                      setFormSettings({ ...formSettings, defaultCheckoutChargeAED: Math.max(0, Number(e.target.value) || 0) })
+                    }
+                    className="w-24 p-2 border border-purple-300 rounded-lg font-extrabold bg-white"
+                  />
+                  <span className="font-bold text-purple-900">AED (Separate from Package)</span>
+                </div>
+              </div>
+
+              <div className="bg-purple-50 p-3 rounded-xl border border-purple-200">
+                <label className="block font-bold text-purple-900 uppercase mb-1">Checkout Charge Label</label>
+                <input
+                  type="text"
+                  value={formSettings.defaultCheckoutChargeLabel ?? 'Checkout & Registration Fee'}
+                  onChange={(e) =>
+                    setFormSettings({ ...formSettings, defaultCheckoutChargeLabel: e.target.value })
+                  }
+                  placeholder="Checkout & Registration Fee"
+                  className="w-full p-2 border border-purple-300 rounded-lg font-semibold bg-white"
+                />
+              </div>
+            </div>
           </div>
 
           {/* Client Portal Permissions */}

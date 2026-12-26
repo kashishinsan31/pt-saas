@@ -1,6 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
-import { formatAED, formatReadableDate, getDaysRemaining, evaluateCancellationPolicy, formatDubaiDate, formatDubaiTime } from '../../utils/dubaiTime';
+import {
+  formatAED,
+  formatReadableDate,
+  getDaysRemaining,
+  evaluateCancellationPolicy,
+  formatDubaiDate,
+  formatDubaiTime,
+  formatDubaiDateTime,
+  calculatePackageCheckoutBreakdown,
+} from '../../utils/dubaiTime';
 import { exportToPDFPrint } from '../../utils/exportUtils';
 import {
   User,
@@ -41,6 +50,7 @@ import {
   Target,
   Compass,
   ListChecks,
+  History,
 } from 'lucide-react';
 import { StripeCheckoutModal } from '../stripe/StripeCheckoutModal';
 import { processStripeApiCharge, getStripe, createStripeCustomer, attachCardTokenToCustomer } from '../../services/stripeApi';
@@ -201,6 +211,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
     trainers,
     packageDefinitions,
     clientPackages,
+    packageChangeHistory,
     bookings,
     payments,
     subscriptions,
@@ -215,6 +226,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
     createBooking,
     rescheduleBooking,
     payAndActivatePackage,
+    validatePromoCode,
     submitSessionReview,
     syncWithStripe,
   } = useApp();
@@ -321,6 +333,63 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
   const [payAgreeTerms, setPayAgreeTerms] = useState(false);
   const [payFeedbackMsg, setPayFeedbackMsg] = useState('');
   const [isProcessingPay, setIsProcessingPay] = useState(false);
+  const [pendingPromoInput, setPendingPromoInput] = useState('');
+  const [pendingPromoCode, setPendingPromoCode] = useState('');
+  const [pendingDiscountAED, setPendingDiscountAED] = useState(0);
+  const [pendingPromoMsg, setPendingPromoMsg] = useState('');
+  const [pendingPromoError, setPendingPromoError] = useState('');
+
+  const getPendingCheckoutBreakdown = (pkg: any) => {
+    const pkgDef = packageDefinitions.find((p) => p.id === pkg?.packageDefinitionId);
+    const vatRatePercent = Number(pkg?.vatRatePercent ?? settings.vatRatePercent ?? 5);
+    const basePriceAED = Number(
+      pkg?.basePriceAED ??
+        pkgDef?.priceAED ??
+        Math.round(((Number(pkg?.packagePriceAED ?? pkg?.priceAED ?? 0)) / (1 + vatRatePercent / 100)) * 100) / 100
+    );
+    const existingDiscount = Number(pkg?.discountAmountAED || 0);
+    const discountAmountAED = pendingDiscountAED > 0 ? pendingDiscountAED : existingDiscount;
+    const discountCode = pendingPromoCode || pkg?.discountCode || undefined;
+    const checkoutChargesAED = Number(pkg?.checkoutChargesAED ?? settings.defaultCheckoutChargeAED ?? 0);
+    const checkoutChargesLabel =
+      checkoutChargesAED > 0
+        ? pkg?.checkoutChargesLabel || settings.defaultCheckoutChargeLabel || 'Checkout Fee'
+        : '';
+    const breakdown = calculatePackageCheckoutBreakdown({
+      basePriceAED,
+      discountAmountAED,
+      checkoutChargesAED,
+      vatRatePercent,
+    });
+    return {
+      ...breakdown,
+      discountCode,
+      checkoutChargesLabel,
+      pkgDef,
+    };
+  };
+
+  const handleApplyPendingPromo = () => {
+    if (!selectedPendingPkg) return;
+    setPendingPromoError('');
+    setPendingPromoMsg('');
+    const code = pendingPromoInput.trim().toUpperCase();
+    if (!code) {
+      setPendingPromoError('Please enter a promo code');
+      return;
+    }
+    const baseInfo = getPendingCheckoutBreakdown(selectedPendingPkg);
+    const validation = validatePromoCode(code, baseInfo.basePriceAED, selectedPendingPkg.packageDefinitionId);
+    if (validation.isValid) {
+      setPendingPromoCode(code);
+      setPendingDiscountAED(validation.discountAmountAED);
+      setPendingPromoMsg(
+        `Code ${code} applied (-${formatAED(validation.discountAmountAED)})`
+      );
+    } else {
+      setPendingPromoError(validation.errorMessage || 'Invalid or expired promo code');
+    }
+  };
 
   const pendingStripeRef = React.useRef<HTMLDivElement>(null);
   const [pendingStripeInstance, setPendingStripeInstance] = useState<any>(null);
@@ -357,7 +426,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
     };
   }, [activePubKey]);
 
-  // Default to first/primary saved card when pending payment modal opens
+  // Default to first/primary saved card & reset promo state when pending payment modal opens
   useEffect(() => {
     if (isPayPendingModalOpen) {
       if (clientSavedCards.length > 0) {
@@ -368,6 +437,11 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
       }
       setPayFeedbackMsg('');
       setPayAgreeTerms(false);
+      setPendingPromoInput('');
+      setPendingPromoCode('');
+      setPendingDiscountAED(0);
+      setPendingPromoMsg('');
+      setPendingPromoError('');
     }
   }, [isPayPendingModalOpen]);
 
@@ -494,27 +568,28 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
     setIsProcessingPay(true);
     setPayFeedbackMsg('');
 
-    const pkgDef = packageDefinitions.find((p) => p.id === selectedPendingPkg.packageDefinitionId);
-    const pkgAmountAED = Number(
-      selectedPendingPkg.packagePriceAED ??
-      selectedPendingPkg.priceAED ??
-      (pkgDef ? Math.round(pkgDef.priceAED * 1.05 * 100) / 100 : 0)
-    );
+    const pendingBreakdown = getPendingCheckoutBreakdown(selectedPendingPkg);
+    const pkgDef = pendingBreakdown.pkgDef;
+    const pkgAmountAED = pendingBreakdown.totalAmountAED;
 
     const isValidStripeCust = (id?: string) => Boolean(id && id.startsWith('cus_') && id !== `cus_${client.id}`);
 
     const recordFailedAttempt = (message: string, chargeId?: string, paymentIntentId?: string) => {
       try {
         const failPayId = `PAY-FAIL-${Date.now()}`;
-        const baseAmt = Math.round((pkgAmountAED / 1.05) * 100) / 100;
-        const vatAmt = Math.round((pkgAmountAED - baseAmt) * 100) / 100;
         setDocument('payments', failPayId, {
           id: failPayId,
           clientId: activeClientId,
           packageId: selectedPendingPkg.id,
           packageName: selectedPendingPkg.packageName || pkgDef?.name || 'Personal Training Package',
-          baseAmountAED: baseAmt,
-          vatAmountAED: vatAmt,
+          baseAmountAED: pendingBreakdown.basePriceAED,
+          discountAmountAED: pendingBreakdown.discountAmountAED,
+          ...(pendingBreakdown.discountCode ? { discountCode: pendingBreakdown.discountCode } : {}),
+          checkoutChargesAED: pendingBreakdown.checkoutChargesAED,
+          ...(pendingBreakdown.checkoutChargesAED > 0 ? { checkoutChargesLabel: pendingBreakdown.checkoutChargesLabel } : {}),
+          subtotalAED: pendingBreakdown.taxableSubtotalAED,
+          vatRatePercent: pendingBreakdown.vatRatePercent,
+          vatAmountAED: pendingBreakdown.vatAmountAED,
           amountAED: pkgAmountAED,
           amountPaidAED: 0,
           outstandingBalanceAED: pkgAmountAED,
@@ -523,6 +598,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
           transactionReference: chargeId || `ERR-${Date.now()}`,
           stripePaymentIntentId: paymentIntentId || chargeId || `ERR-${Date.now()}`,
           status: 'Failed',
+          allotmentType: selectedPendingPkg.allotmentType || 'ALLOTMENT',
           notes: `Stripe Card Declined: ${message}`,
           createdAt: new Date().toISOString(),
         });
@@ -604,7 +680,17 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
         stripeRes.stripeChargeId,
         customerIdToVault,
         sc.stripeToken,
-        true
+        true,
+        {
+          ...(pendingBreakdown.discountCode ? { discountCode: pendingBreakdown.discountCode } : {}),
+          discountAmountAED: pendingBreakdown.discountAmountAED,
+          checkoutChargesAED: pendingBreakdown.checkoutChargesAED,
+          ...(pendingBreakdown.checkoutChargesAED > 0 ? { checkoutChargesLabel: pendingBreakdown.checkoutChargesLabel } : {}),
+          vatRatePercent: pendingBreakdown.vatRatePercent,
+          subtotalAED: pendingBreakdown.taxableSubtotalAED,
+          vatAmountAED: pendingBreakdown.vatAmountAED,
+          totalAmountAED: pendingBreakdown.totalAmountAED,
+        }
       );
 
       setIsProcessingPay(false);
@@ -732,7 +818,17 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
         stripeRes.stripeChargeId,
         customerIdToVault,
         cardToken,
-        paySaveDefaultCard
+        paySaveDefaultCard,
+        {
+          ...(pendingBreakdown.discountCode ? { discountCode: pendingBreakdown.discountCode } : {}),
+          discountAmountAED: pendingBreakdown.discountAmountAED,
+          checkoutChargesAED: pendingBreakdown.checkoutChargesAED,
+          ...(pendingBreakdown.checkoutChargesAED > 0 ? { checkoutChargesLabel: pendingBreakdown.checkoutChargesLabel } : {}),
+          vatRatePercent: pendingBreakdown.vatRatePercent,
+          subtotalAED: pendingBreakdown.taxableSubtotalAED,
+          vatAmountAED: pendingBreakdown.vatAmountAED,
+          totalAmountAED: pendingBreakdown.totalAmountAED,
+        }
       );
 
       setIsProcessingPay(false);
@@ -1015,13 +1111,18 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
       (d) => d.name.toLowerCase() === (pay.packageName || '').replace(/\s*\(Auto-Pay Renewal\)$/i, '').trim().toLowerCase()
     );
     const validityDays = matchedDef?.validityDays || 30;
+    const baseAmt = pay.baseAmountAED ?? pay.amountAED;
+    const discAmt = pay.discountAmountAED ?? 0;
+    const chargesAmt = pay.checkoutChargesAED ?? 0;
+    const vatPct = pay.vatRatePercent ?? 5;
+    const vatAmt = pay.vatAmountAED ?? 0;
 
     const receiptHtml = `
       <div style="border: 2px solid #1e3a8a; padding: 24px; border-radius: 12px; max-width: 600px; margin: 0 auto; font-family: sans-serif;">
         <div style="display: flex; justify-content: space-between; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px;">
           <div>
             <h2 style="margin: 0; color: #1e3a8a;">OFFICIAL PAYMENT RECEIPT</h2>
-            <p style="margin: 4px 0 0 0; font-size: 12px; color: #64748b;">Receipt ID: ${pay.id} • Stripe Ref: ${pay.transactionReference}</p>
+            <p style="margin: 4px 0 0 0; font-size: 12px; color: #64748b;">Receipt ID: ${pay.id} • Ref: ${pay.transactionReference}${pay.allotmentType ? ` • ${pay.allotmentType}` : ''}</p>
           </div>
           <div style="text-align: right;">
             <span style="background: #dcfce7; color: #166534; padding: 4px 12px; border-radius: 9999px; font-weight: bold; font-size: 12px;">PAID VERIFIED</span>
@@ -1031,13 +1132,42 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
         <div style="margin-top: 20px; font-size: 13px;">
           <p><strong>CLIENT NAME:</strong> ${client.fullName}</p>
           <p><strong>COMMUNITY:</strong> ${client.communityName}, Dubai, UAE</p>
-          <p><strong>PACKAGE PURCHASED:</strong> ${pay.packageName}</p>
-          <p><strong>DESCRIPTION:</strong> Personal Training package containing training sessions with assigned trainer ${trainer?.fullName || 'Specialist'}. Valid for ${validityDays} calendar days in Asia/Dubai timezone.</p>
+          <p><strong>PACKAGE PURCHASED:</strong> ${pay.packageName} (${validityDays}-Day Validity)</p>
+          <p><strong>ASSIGNED TRAINER:</strong> ${trainer?.fullName || 'Specialist'}</p>
           <p><strong>PAYMENT METHOD:</strong> ${pay.paymentMethod}</p>
           <p><strong>DATE & TIME:</strong> ${formatReadableDate(pay.paymentDate) || pay.paymentDate}${(() => { const t = formatDubaiTime((pay as any).paidAt || (pay as any).failedAt || pay.createdAt); return t ? ` at ${t}` : ' GST'; })()}</p>
         </div>
 
-        <div style="margin-top: 24px; padding-top: 16px; border-top: 2px solid #0f172a; text-align: right; font-size: 18px; font-weight: 800; color: #0f172a;">
+        <table style="width: 100%; margin-top: 18px; border-collapse: collapse; font-size: 13px;">
+          <thead>
+            <tr style="background: #0f172a; color: white; text-align: left;">
+              <th style="padding: 8px;">Item</th>
+              <th style="padding: 8px; text-align: right;">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">Package Base Price</td>
+              <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: right;">AED ${baseAmt.toLocaleString()}</td>
+            </tr>
+            ${discAmt > 0 ? `
+            <tr>
+              <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #166534;">Discount ${pay.discountCode ? `(${pay.discountCode})` : ''}</td>
+              <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #166534;">-AED ${discAmt.toLocaleString()}</td>
+            </tr>` : ''}
+            ${chargesAmt > 0 ? `
+            <tr>
+              <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #3730a3;">${pay.checkoutChargesLabel || 'Checkout Charges'} (Separate)</td>
+              <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #3730a3;">+AED ${chargesAmt.toLocaleString()}</td>
+            </tr>` : ''}
+            <tr>
+              <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">UAE VAT (${vatPct}%)</td>
+              <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; text-align: right;">+AED ${vatAmt.toLocaleString()}</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div style="margin-top: 20px; padding-top: 12px; border-top: 2px solid #0f172a; text-align: right; font-size: 18px; font-weight: 800; color: #0f172a;">
           TOTAL AMOUNT PAID: AED ${pay.amountPaidAED.toLocaleString()}
         </div>
       </div>
@@ -1958,7 +2088,20 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
                   >
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
                       <div>
-                        <span className="font-black text-slate-900 text-base">{p.packageName}</span>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-black text-slate-900 text-base">{p.packageName}</span>
+                          {p.allotmentType && (
+                            <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full ${
+                              p.allotmentType === 'UPGRADE'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : p.allotmentType === 'DOWNGRADE'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-blue-100 text-blue-800'
+                            }`}>
+                              {p.allotmentType}
+                            </span>
+                          )}
+                        </div>
                         <div className="text-slate-500 font-mono text-[10px] sm:text-[11px] break-all mt-0.5">
                           Ref: {p.id} • {p.transactionReference}
                         </div>
@@ -1984,7 +2127,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
                       </div>
                     </div>
 
-                    <div className="bg-white p-3 rounded-xl border border-slate-200 text-slate-700 text-xs space-y-1">
+                    <div className="bg-white p-3 rounded-xl border border-slate-200 text-slate-700 text-xs space-y-1.5">
                       <div>
                         <strong>Description:</strong> Personal training package with trainer {trainer?.fullName || 'Specialist'}. Valid for{' '}
                         {packageDefinitions.find(
@@ -1992,6 +2135,24 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
                         )?.validityDays || 30}{' '}
                         calendar days.
                       </div>
+                      {(p.baseAmountAED !== undefined || (p.checkoutChargesAED || 0) > 0 || p.vatAmountAED !== undefined) && (
+                        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-600 bg-slate-50 px-2.5 py-1.5 rounded-lg border border-slate-200/80">
+                          <span>Base: <strong className="text-slate-900">{formatAED(p.baseAmountAED ?? p.amountAED)}</strong></span>
+                          {(p.discountAmountAED || 0) > 0 && (
+                            <span className="text-emerald-700">Discount: <strong>-{formatAED(p.discountAmountAED || 0)}</strong></span>
+                          )}
+                          {(p.checkoutChargesAED || 0) > 0 && (
+                            <span className="text-indigo-700">
+                              {p.checkoutChargesLabel || 'Checkout Charges'}: <strong>+{formatAED(p.checkoutChargesAED || 0)}</strong>
+                            </span>
+                          )}
+                          {p.vatAmountAED !== undefined && (
+                            <span className="text-blue-700">
+                              VAT ({p.vatRatePercent ?? 5}%): <strong>+{formatAED(p.vatAmountAED)}</strong>
+                            </span>
+                          )}
+                        </div>
+                      )}
                       <div className="text-[11px] text-slate-500">
                         Method: {p.paymentMethod} • Date: {formatReadableDate(p.paymentDate) || p.paymentDate}
                         {(() => {
@@ -2046,6 +2207,60 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({ initialSection
               });
             })()}
           </div>
+
+          {/* Client Package Allotment, Upgrade & Downgrade History Timeline */}
+          {(() => {
+            const myHistory = packageChangeHistory.filter((h) => h.clientId === activeClientId);
+            if (myHistory.length === 0) return null;
+            return (
+              <div className="pt-4 border-t border-slate-200 space-y-3">
+                <h4 className="font-extrabold text-slate-900 text-sm flex items-center gap-2">
+                  <History className="w-4 h-4 text-blue-600" />
+                  <span>Package Allotment, Upgrade & Downgrade History ({myHistory.length})</span>
+                </h4>
+                <div className="space-y-2">
+                  {myHistory.map((h) => (
+                    <div key={h.id} className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 text-xs space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                            h.changeType === 'UPGRADE'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : h.changeType === 'DOWNGRADE'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-blue-100 text-blue-800'
+                          }`}>
+                            {h.changeType.replace('_', ' ')}
+                          </span>
+                          <span className="font-extrabold text-slate-900">
+                            {h.fromPackageName ? `${h.fromPackageName} → ` : ''}
+                            {h.toPackageName}
+                          </span>
+                        </div>
+                        <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                          h.paymentStatus === 'Paid'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}>
+                          {h.paymentStatus} • {formatAED(h.totalAmountAED)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600 flex flex-wrap gap-x-3 gap-y-0.5">
+                        <span>Base: {formatAED(h.basePriceAED)}</span>
+                        {(h.discountAmountAED || 0) > 0 && <span className="text-emerald-700">Disc: -{formatAED(h.discountAmountAED || 0)}</span>}
+                        {(h.checkoutChargesAED || 0) > 0 && (
+                          <span className="text-indigo-700">{h.checkoutChargesLabel || 'Charges'}: +{formatAED(h.checkoutChargesAED || 0)}</span>
+                        )}
+                        <span className="text-blue-700">VAT ({h.vatRatePercent}%): +{formatAED(h.vatAmountAED)}</span>
+                        <span>Sessions Granted: {h.allocatedCredits}</span>
+                        <span>{formatDubaiDateTime(h.timestamp)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -3112,19 +3327,84 @@ Personal training session packages are personal and non-transferable. Package re
             </div>
 
             <form onSubmit={handlePayAndActivate} className="flex flex-col flex-1 min-h-0 overflow-hidden">
+              {(() => {
+                const pendingBreakdown = getPendingCheckoutBreakdown(selectedPendingPkg);
+                return (
+                  <>
               <div className="flex-1 overflow-y-auto overscroll-contain p-3.5 sm:p-5 space-y-3.5 sm:space-y-4">
-                {/* Invoice Summary Box */}
-                <div className="bg-slate-50 p-3 sm:p-4 rounded-2xl border border-slate-200 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <span className="text-[9px] sm:text-[10px] font-extrabold uppercase text-amber-700 tracking-wider bg-amber-100 px-2 py-0.5 rounded">
-                      DUE INVOICE
-                    </span>
-                    <h4 className="font-black text-slate-900 text-sm sm:text-base mt-1 truncate">{selectedPendingPkg.packageName}</h4>
-                    <p className="text-[11px] sm:text-xs text-slate-500">{selectedPendingPkg.totalSessions} Sessions • Strict 30-Day Expiry</p>
+                {/* Itemized Invoice Summary Box */}
+                <div className="bg-slate-50 p-3.5 sm:p-4 rounded-2xl border border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-[9px] sm:text-[10px] font-extrabold uppercase text-amber-700 tracking-wider bg-amber-100 px-2 py-0.5 rounded">
+                          DUE INVOICE
+                        </span>
+                        {selectedPendingPkg.allotmentType && (
+                          <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded bg-blue-100 text-blue-800">
+                            {selectedPendingPkg.allotmentType}
+                          </span>
+                        )}
+                      </div>
+                      <h4 className="font-black text-slate-900 text-sm sm:text-base mt-1 truncate">{selectedPendingPkg.packageName}</h4>
+                      <p className="text-[11px] sm:text-xs text-slate-500">{selectedPendingPkg.totalSessions} Sessions • Strict 30-Day Expiry</p>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="text-lg sm:text-xl font-black text-slate-900">{formatAED(pendingBreakdown.totalAmountAED)}</div>
+                      <div className="text-[10px] text-emerald-700 font-bold">Instant Activation</div>
+                    </div>
                   </div>
-                  <div className="text-right shrink-0">
-                    <div className="text-lg sm:text-xl font-black text-slate-900">{formatAED(selectedPendingPkg.packagePriceAED)}</div>
-                    <div className="text-[10px] text-emerald-700 font-bold">Instant Activation</div>
+
+                  {/* Promo Code Input */}
+                  {!(selectedPendingPkg.discountAmountAED > 0) && (
+                    <div className="bg-white p-2.5 rounded-xl border border-slate-200 space-y-1.5">
+                      <div className="flex items-center space-x-2">
+                        <input
+                          type="text"
+                          placeholder="Promo Code (e.g. WELCOME10)"
+                          value={pendingPromoInput}
+                          onChange={(e) => setPendingPromoInput(e.target.value)}
+                          className="flex-1 p-2 text-xs font-mono font-bold uppercase border border-slate-300 rounded-lg bg-slate-50/60 min-w-0"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleApplyPendingPromo}
+                          className="px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-lg shrink-0 cursor-pointer"
+                        >
+                          Apply
+                        </button>
+                      </div>
+                      {pendingPromoMsg && <div className="text-[11px] font-bold text-emerald-700">{pendingPromoMsg}</div>}
+                      {pendingPromoError && <div className="text-[11px] font-bold text-red-600">{pendingPromoError}</div>}
+                    </div>
+                  )}
+
+                  {/* Breakdown */}
+                  <div className="bg-white p-2.5 rounded-xl border border-slate-200 space-y-1 text-[11px] text-slate-700">
+                    <div className="flex justify-between">
+                      <span className="font-semibold text-slate-500">Package Base Price:</span>
+                      <span className="font-bold text-slate-900">{formatAED(pendingBreakdown.basePriceAED)}</span>
+                    </div>
+                    {pendingBreakdown.discountAmountAED > 0 && (
+                      <div className="flex justify-between text-emerald-700 font-semibold">
+                        <span>Discount {pendingBreakdown.discountCode ? `(${pendingBreakdown.discountCode})` : ''}:</span>
+                        <span>-{formatAED(pendingBreakdown.discountAmountAED)}</span>
+                      </div>
+                    )}
+                    {pendingBreakdown.checkoutChargesAED > 0 && (
+                      <div className="flex justify-between text-indigo-800 font-semibold">
+                        <span>+ {pendingBreakdown.checkoutChargesLabel || 'Checkout Charges'} (Separate):</span>
+                        <span>+{formatAED(pendingBreakdown.checkoutChargesAED)}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between text-blue-900 font-semibold">
+                      <span>+ {pendingBreakdown.vatRatePercent}% UAE VAT:</span>
+                      <span>+{formatAED(pendingBreakdown.vatAmountAED)}</span>
+                    </div>
+                    <div className="flex justify-between font-black text-slate-950 pt-1 border-t border-slate-200 text-xs">
+                      <span>Total Payable at Checkout:</span>
+                      <span className="text-blue-700">{formatAED(pendingBreakdown.totalAmountAED)}</span>
+                    </div>
                   </div>
                 </div>
 
@@ -3362,7 +3642,7 @@ Personal training session packages are personal and non-transferable. Package re
               <div className="sticky bottom-0 bg-white/95 backdrop-blur-xs border-t border-slate-200 px-3.5 py-2.5 sm:px-5 sm:py-3.5 flex items-center justify-between gap-2 shrink-0 z-10 shadow-xs">
                 <div className="text-left hidden xs:block sm:block">
                   <span className="text-[9px] text-slate-400 uppercase font-bold block leading-none">Total Due</span>
-                  <span className="text-sm sm:text-base font-black text-slate-900 leading-tight">{formatAED(selectedPendingPkg.packagePriceAED)}</span>
+                  <span className="text-sm sm:text-base font-black text-slate-900 leading-tight">{formatAED(pendingBreakdown.totalAmountAED)}</span>
                 </div>
                 <div className="flex items-center space-x-2 w-full xs:w-auto sm:w-auto justify-end">
                   <button
@@ -3393,17 +3673,20 @@ Personal training session packages are personal and non-transferable. Package re
                     ) : selectedPendingSavedCardId !== 'NEW_CARD' ? (
                       <>
                         <Lock className="w-3.5 h-3.5 shrink-0" />
-                        <span>Pay {formatAED(selectedPendingPkg.packagePriceAED)} with Saved Card</span>
+                        <span>Pay {formatAED(pendingBreakdown.totalAmountAED)} with Saved Card</span>
                       </>
                     ) : (
                       <>
                         <Lock className="w-3.5 h-3.5 shrink-0" />
-                        <span>Pay {formatAED(selectedPendingPkg.packagePriceAED)} & Activate Plan</span>
+                        <span>Pay {formatAED(pendingBreakdown.totalAmountAED)} & Activate Plan</span>
                       </>
                     )}
                   </button>
                 </div>
               </div>
+                  </>
+                );
+              })()}
             </form>
           </div>
         </div>

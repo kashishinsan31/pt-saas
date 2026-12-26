@@ -30,6 +30,8 @@
         "assignedTrainerId": { "type": "string", "description": "Assigned trainer ID" },
         "status": { "type": "string", "description": "Active, Inactive, Archived" },
         "stripeCustomerId": { "type": "string", "description": "Stripe customer ID" },
+        "sourceLeadId": { "type": "string", "description": "Source Lead ID when converted from Leads CRM" },
+        "convertedFromLeadAt": { "type": "string", "description": "Timestamp of lead conversion" },
         "createdAt": { "type": "string", "description": "Creation timestamp" }
       },
       "required": ["id", "fullName", "email", "whatsappNumber", "assignedTrainerId", "status"]
@@ -71,7 +73,15 @@
         "clientId": { "type": "string", "description": "Client ID reference" },
         "packageDefinitionId": { "type": "string", "description": "Package definition ID" },
         "packageName": { "type": "string", "description": "Package name" },
-        "packagePriceAED": { "type": "number", "description": "Price paid in AED" },
+        "basePriceAED": { "type": "number", "description": "Catalog base price before checkout charges and VAT" },
+        "checkoutChargesAED": { "type": "number", "description": "Additional checkout charges applied at checkout" },
+        "checkoutChargesLabel": { "type": "string", "description": "Checkout charges label" },
+        "vatRatePercent": { "type": "number", "description": "VAT rate percentage" },
+        "vatAmountAED": { "type": "number", "description": "VAT amount in AED" },
+        "packagePriceAED": { "type": "number", "description": "Total payable price in AED" },
+        "allotmentType": { "type": "string", "description": "ALLOTMENT, UPGRADE, DOWNGRADE, or RENEWAL" },
+        "previousPackageId": { "type": "string", "description": "Previous package ID on upgrade or downgrade" },
+        "sourceLeadId": { "type": "string", "description": "Source Lead ID for initial allotment" },
         "totalSessions": { "type": "number", "description": "Total sessions allocated" },
         "completedSessions": { "type": "number", "description": "Completed session count" },
         "refundedSessions": { "type": "number", "description": "Refunded session count" },
@@ -81,7 +91,7 @@
         "remainingSessions": { "type": "number", "description": "Active remaining credits" },
         "startDate": { "type": "string", "description": "Package start date" },
         "expiryDate": { "type": "string", "description": "Package expiry date" },
-        "status": { "type": "string", "description": "Active, Pending Payment, Completed, Expired, Cancelled" },
+        "status": { "type": "string", "description": "Active, Pending Payment, Completed, Expired, Cancelled, Superseded" },
         "paymentReference": { "type": "string", "description": "Associated payment ID" },
         "purchasedAt": { "type": "string", "description": "Purchase timestamp" }
       },
@@ -113,13 +123,21 @@
         "clientId": { "type": "string", "description": "Client ID" },
         "packageId": { "type": "string", "description": "Package ID" },
         "packageName": { "type": "string", "description": "Package name" },
+        "baseAmountAED": { "type": "number", "description": "Base package amount excluding checkout charges and VAT" },
+        "discountAmountAED": { "type": "number", "description": "Promo discount applied" },
+        "checkoutChargesAED": { "type": "number", "description": "Checkout charges applied at checkout" },
+        "checkoutChargesLabel": { "type": "string", "description": "Checkout charges label" },
+        "vatRatePercent": { "type": "number", "description": "VAT rate percentage" },
+        "vatAmountAED": { "type": "number", "description": "VAT amount in AED" },
         "amountAED": { "type": "number", "description": "Total amount in AED" },
         "amountPaidAED": { "type": "number", "description": "Amount paid" },
         "outstandingBalanceAED": { "type": "number", "description": "Outstanding balance" },
         "paymentDate": { "type": "string", "description": "Date of payment" },
         "paymentMethod": { "type": "string", "description": "Payment method: Stripe, Card, Cash, Bank Transfer" },
         "transactionReference": { "type": "string", "description": "Reference / Receipt number" },
-        "status": { "type": "string", "description": "Paid, Partially Paid, Pending, Failed, Refunded" },
+        "status": { "type": "string", "description": "Paid, Partially Paid, Pending, Failed, Refunded, Superseded" },
+        "allotmentType": { "type": "string", "description": "ALLOTMENT, UPGRADE, DOWNGRADE, or RENEWAL" },
+        "packageChangeId": { "type": "string", "description": "Linked PackageChangeHistory ID" },
         "stripePaymentIntentId": { "type": "string", "description": "Stripe Payment Intent ID" },
         "createdAt": { "type": "string", "description": "Creation timestamp" }
       },
@@ -200,7 +218,13 @@
         "timezone": { "type": "string", "description": "Asia/Dubai" },
         "stripeMode": { "type": "string", "description": "test or live" },
         "defaultPackageValidityDays": { "type": "number", "description": "Validity days default" },
-        "cancellationThresholdHours": { "type": "number", "description": "Cancellation policy hours" }
+        "cancellationThresholdHours": { "type": "number", "description": "Cancellation policy hours" },
+        "vatRatePercent": { "type": "number", "description": "Default checkout VAT percentage" },
+        "defaultCheckoutChargeAED": { "type": "number", "description": "Default additional checkout fee in AED" },
+        "defaultCheckoutChargeLabel": { "type": "string", "description": "Label for default checkout fee" },
+        "whatsappApiEnabled": { "type": "boolean", "description": "Whether Meta WhatsApp Cloud API is active" },
+        "whatsappPhoneNumberId": { "type": "string", "description": "WhatsApp Cloud API Phone Number ID" },
+        "birthdayOfferDiscountPercent": { "type": "number", "description": "Default birthday month discount %" }
       },
       "required": ["companyName", "currency", "timezone"]
     },
@@ -239,6 +263,72 @@
         "details": { "type": "string", "description": "Details" }
       },
       "required": ["id", "timestamp", "userId", "action"]
+    },
+    "Lead": {
+      "description": "Prospective client leads in the admin CRM pipeline with birthday tracking",
+      "properties": {
+        "id": { "type": "string", "description": "Lead ID (e.g. WW-LD-3001)" },
+        "fullName": { "type": "string", "description": "Lead full name" },
+        "email": { "type": "string", "description": "Lead email address" },
+        "whatsappNumber": { "type": "string", "description": "Lead WhatsApp phone number" },
+        "dateOfBirth": { "type": "string", "description": "Date of birth YYYY-MM-DD" },
+        "communityName": { "type": "string", "description": "Dubai community" },
+        "source": { "type": "string", "description": "Acquisition source" },
+        "stage": { "type": "string", "description": "Pipeline stage" },
+        "followUpDate": { "type": "string", "description": "Follow-up date YYYY-MM-DD" },
+        "convertedClientId": { "type": "string", "description": "Linked Client ID after conversion" },
+        "lastBirthdayWishYear": { "type": "number", "description": "Year of last birthday wish" },
+        "lastBirthdayOfferYear": { "type": "number", "description": "Year of last birthday month offer" },
+        "birthdayPromoCode": { "type": "string", "description": "Assigned birthday promo code" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" }
+      },
+      "required": ["id", "fullName", "whatsappNumber", "source", "stage", "createdAt"]
+    },
+    "WhatsAppMessageLog": {
+      "description": "Dispatch logs for WhatsApp Cloud API and WhatsApp Web messages",
+      "properties": {
+        "id": { "type": "string", "description": "Log ID" },
+        "recipientType": { "type": "string", "description": "lead or client" },
+        "recipientId": { "type": "string", "description": "Lead or Client ID" },
+        "recipientName": { "type": "string", "description": "Recipient name" },
+        "phoneNumber": { "type": "string", "description": "Normalized WhatsApp number" },
+        "category": { "type": "string", "description": "lead_followup, birthday_wish, birthday_month_offer, custom" },
+        "messageText": { "type": "string", "description": "Sent message content" },
+        "promoCode": { "type": "string", "description": "Attached promo code if applicable" },
+        "deliveryMethod": { "type": "string", "description": "whatsapp_cloud_api or whatsapp_web_fallback" },
+        "status": { "type": "string", "description": "Sent, Failed, or Opened WhatsApp" },
+        "apiMessageId": { "type": "string", "description": "Meta WhatsApp API message ID" },
+        "sentAt": { "type": "string", "description": "ISO timestamp" }
+      },
+      "required": ["id", "recipientType", "recipientId", "phoneNumber", "category", "messageText", "status", "sentAt"]
+    },
+    "PackageChangeHistory": {
+      "description": "Audit trail for initial package allotment (from lead conversion) and subsequent package upgrades and downgrades",
+      "properties": {
+        "id": { "type": "string", "description": "History ID" },
+        "clientId": { "type": "string", "description": "Client ID" },
+        "clientName": { "type": "string", "description": "Client name" },
+        "changeType": { "type": "string", "description": "ALLOTMENT, UPGRADE, or DOWNGRADE" },
+        "fromPackageId": { "type": "string", "description": "Previous ClientPackage ID" },
+        "fromPackageName": { "type": "string", "description": "Previous package name" },
+        "toPackageId": { "type": "string", "description": "New ClientPackage ID" },
+        "toPackageName": { "type": "string", "description": "New package name" },
+        "carriedOverCredits": { "type": "number", "description": "Carried over credits" },
+        "allocatedCredits": { "type": "number", "description": "Total allocated credits" },
+        "basePriceAED": { "type": "number", "description": "Base package price" },
+        "discountAmountAED": { "type": "number", "description": "Discount applied" },
+        "checkoutChargesAED": { "type": "number", "description": "Additional checkout charges applied at checkout" },
+        "vatRatePercent": { "type": "number", "description": "VAT rate percent" },
+        "vatAmountAED": { "type": "number", "description": "VAT amount in AED" },
+        "totalAmountAED": { "type": "number", "description": "Total payable amount" },
+        "priceDifferenceAED": { "type": "number", "description": "Difference vs previous base price" },
+        "paymentId": { "type": "string", "description": "Linked PaymentRecord ID" },
+        "paymentStatus": { "type": "string", "description": "Payment status" },
+        "paymentMethod": { "type": "string", "description": "Payment method" },
+        "sourceLeadId": { "type": "string", "description": "Source Lead ID if initial allotment" },
+        "timestamp": { "type": "string", "description": "ISO timestamp" }
+      },
+      "required": ["id", "clientId", "changeType", "toPackageId", "toPackageName", "totalAmountAED", "paymentId", "timestamp"]
     }
   },
   "firestore": {
@@ -357,6 +447,30 @@
     "/auditLogs/{logId}": {
       "entity": "AuditLogItem",
       "description": "Audit logs for security and compliance",
+      "allow": {
+        "read": "true",
+        "write": "true"
+      }
+    },
+    "/leads/{leadId}": {
+      "entity": "Lead",
+      "description": "Admin CRM leads and birthday marketing records",
+      "allow": {
+        "read": "true",
+        "write": "true"
+      }
+    },
+    "/whatsappLogs/{logId}": {
+      "entity": "WhatsAppMessageLog",
+      "description": "WhatsApp API and message delivery logs",
+      "allow": {
+        "read": "true",
+        "write": "true"
+      }
+    },
+    "/packageChangeHistory/{historyId}": {
+      "entity": "PackageChangeHistory",
+      "description": "Package allotment, upgrade, and downgrade history linked with payments",
       "allow": {
         "read": "true",
         "write": "true"

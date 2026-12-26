@@ -17,11 +17,13 @@ import {
   X,
   LogOut,
   Zap,
+  Target,
 } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
 
 export type ActiveTab =
   | 'dashboard'
+  | 'leads'
   | 'clients'
   | 'trainers'
   | 'packages'
@@ -65,6 +67,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Zap,
       roles: ['admin', 'trainer'],
       badge: 'SMART HUB',
+    },
+    {
+      id: 'leads',
+      label: 'Leads & Birthdays',
+      icon: Target,
+      roles: ['admin'],
+      badge: 'CRM',
     },
     {
       id: 'clients',

@@ -49,6 +49,11 @@ export interface Client {
   healthDeclaration?: HealthDeclaration;
   healthIssues?: HealthIssueNote[];
   bodyMetrics?: BodyMetricEntry[];
+  lastBirthdayWishYear?: number;
+  lastBirthdayOfferYear?: number;
+  birthdayPromoCode?: string;
+  sourceLeadId?: string;
+  convertedFromLeadAt?: string;
   createdAt: string;
 }
 
@@ -132,14 +137,26 @@ export interface PackageDefinition {
 
 export type ClientPackageStatus = 'Active' | 'Pending Payment' | 'Completed' | 'Expired' | 'Cancelled' | 'Superseded';
 
+export type PackageAllotmentType = 'ALLOTMENT' | 'UPGRADE' | 'DOWNGRADE' | 'RENEWAL';
+export type PackageChangeType = 'ALLOTMENT' | 'UPGRADE' | 'DOWNGRADE';
+
 export interface ClientPackage {
   id: string; // e.g. PKG-2026-901
   clientId: string;
   packageDefinitionId: string;
   packageName: string;
-  basePriceAED?: number; // Base price before VAT
-  vatAmountAED?: number; // 5% UAE VAT
-  packagePriceAED: number; // Total price including VAT
+  basePriceAED?: number; // Base price before discount, checkout charges, and VAT
+  discountCode?: string;
+  discountAmountAED?: number;
+  checkoutChargesAED?: number; // Extra checkout-time fees (processing / registration / admin fee)
+  checkoutChargesLabel?: string;
+  vatRatePercent?: number; // Configurable VAT %, defaults to 5
+  vatAmountAED?: number; // VAT calculated at checkout
+  packagePriceAED: number; // Total price payable including checkout charges & VAT
+  allotmentType?: PackageAllotmentType;
+  previousPackageId?: string;
+  sourceLeadId?: string;
+  carriedOverCredits?: number;
   totalSessions: number;
   completedSessions: number;
   refundedSessions: number;
@@ -211,6 +228,8 @@ export interface SessionBooking {
 
 export type TransactionType =
   | 'PURCHASE_ALLOCATION'
+  | 'PACKAGE_UPGRADE'
+  | 'PACKAGE_DOWNGRADE'
   | 'SESSION_COMPLETED'
   | 'ON_TIME_CANCELLATION_REFUND'
   | 'LATE_CANCELLATION_DEDUCTION'
@@ -244,22 +263,65 @@ export interface PaymentRecord {
   clientId: string;
   packageId: string;
   packageName: string;
-  baseAmountAED?: number; // Base price excluding VAT
+  baseAmountAED?: number; // Base package price excluding checkout charges and VAT
   discountAmountAED?: number; // Discount applied
   discountCode?: string; // e.g. PROMO10, VIP20
-  subtotalAED?: number; // Base - Discount
-  vatAmountAED?: number; // 5% UAE VAT added separately
+  checkoutChargesAED?: number; // Separate checkout-time charges (registration/processing/service fee)
+  checkoutChargesLabel?: string;
+  subtotalAED?: number; // Base - Discount + Checkout Charges
+  vatRatePercent?: number; // VAT rate applied at checkout (default 5%)
+  vatAmountAED?: number; // UAE VAT added separately at checkout
   amountAED: number; // Total AED payable (Subtotal + VAT)
   amountPaidAED: number;
   outstandingBalanceAED: number;
   paymentDate: string;
+  paidAt?: string;
   paymentMethod: PaymentMethod;
   transactionReference: string;
   status: PaymentStatus;
+  allotmentType?: PackageAllotmentType;
+  packageChangeId?: string;
   receiptUrl?: string;
   stripePaymentIntentId?: string;
   notes?: string;
   createdAt: string;
+}
+
+export interface PackageChangeHistory {
+  id: string; // e.g. PCH-1700...
+  clientId: string;
+  clientName: string;
+  changeType: PackageChangeType;
+  fromPackageId?: string;
+  fromPackageDefinitionId?: string;
+  fromPackageName?: string;
+  fromSessionCount?: number;
+  fromPriceAED?: number;
+  toPackageId: string;
+  toPackageDefinitionId: string;
+  toPackageName: string;
+  toSessionCount: number;
+  toPriceAED: number;
+  carriedOverCredits: number;
+  allocatedCredits: number;
+  basePriceAED: number;
+  discountCode?: string;
+  discountAmountAED: number;
+  checkoutChargesAED: number;
+  checkoutChargesLabel?: string;
+  vatRatePercent: number;
+  vatAmountAED: number;
+  totalAmountAED: number;
+  priceDifferenceAED: number;
+  paymentId: string;
+  paymentStatus: PaymentStatus;
+  paymentMethod: PaymentMethod;
+  sourceLeadId?: string;
+  notes?: string;
+  performedByUserId: string;
+  performedByName: string;
+  performedByRole: UserRole | 'system';
+  timestamp: string;
 }
 
 export interface SavedCard {
@@ -330,6 +392,9 @@ export interface SystemSettings {
   defaultPackageValidityDays: number; // 30
   cancellationThresholdHours: number; // 12
   defaultSessionDurationMinutes: number; // 60
+  vatRatePercent?: number; // Default 5%
+  defaultCheckoutChargeAED?: number; // Optional checkout surcharge / registration fee (default 0)
+  defaultCheckoutChargeLabel?: string; // e.g. "Checkout & Registration Fee"
   stripePublishableKey: string;
   stripeLivePublishableKey?: string;
   stripeSecretKey?: string;
@@ -337,6 +402,14 @@ export interface SystemSettings {
   stripeStatementDescriptor?: string;
   stripeMode: 'test' | 'live';
   whatsappNotificationEnabled: boolean;
+  whatsappApiEnabled?: boolean;
+  whatsappPhoneNumberId?: string;
+  whatsappAccessToken?: string;
+  whatsappApiVersion?: string;
+  whatsappDefaultCountryCode?: string;
+  birthdayOfferDiscountPercent?: number;
+  birthdayWishTemplate?: string;
+  birthdayOfferTemplate?: string;
   emailNotificationEnabled: boolean;
   clientPdfReceiptEnabled: boolean;
   paymentTermsAndConditions?: string;
@@ -371,5 +444,58 @@ export interface PromoCode {
   applicablePackageIds?: string[]; // specific package IDs or empty for all
   status: 'Active' | 'Inactive' | 'Expired';
   createdAt: string;
+}
+
+export type LeadSource = 'Instagram' | 'Website' | 'Referral' | 'Walk-In' | 'WhatsApp' | 'Facebook' | 'Other';
+export type LeadStage = 'New' | 'Contacted' | 'Trial Scheduled' | 'Proposal Sent' | 'Converted' | 'Lost';
+
+export interface Lead {
+  id: string; // e.g. WW-LD-3001
+  fullName: string;
+  email?: string;
+  whatsappNumber: string; // with country code, e.g. +971501234567
+  dateOfBirth?: string; // YYYY-MM-DD (used for Birthday Wish & Birthday Month Offer)
+  communityName?: string;
+  source: LeadSource;
+  stage: LeadStage;
+  fitnessGoal?: string;
+  interestedPackageId?: string;
+  assignedTrainerId?: string;
+  followUpDate?: string; // YYYY-MM-DD
+  notes?: string;
+  convertedClientId?: string;
+  lastContactedAt?: string;
+  lastBirthdayWishYear?: number;
+  lastBirthdayOfferYear?: number;
+  birthdayPromoCode?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type WhatsAppMessageCategory =
+  | 'lead_followup'
+  | 'birthday_wish'
+  | 'birthday_month_offer'
+  | 'custom';
+
+export type WhatsAppDeliveryMethod = 'whatsapp_cloud_api' | 'whatsapp_web_fallback';
+export type WhatsAppMessageStatus = 'Sent' | 'Failed' | 'Opened WhatsApp';
+
+export interface WhatsAppMessageLog {
+  id: string; // e.g. WA-LOG-1700...
+  recipientType: 'lead' | 'client';
+  recipientId: string;
+  recipientName: string;
+  phoneNumber: string;
+  category: WhatsAppMessageCategory;
+  messageText: string;
+  promoCode?: string;
+  deliveryMethod: WhatsAppDeliveryMethod;
+  status: WhatsAppMessageStatus;
+  apiMessageId?: string;
+  errorMessage?: string;
+  sentAt: string;
+  sentByUserId: string;
+  sentByUserName: string;
 }
 

@@ -1,7 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import { PackageDefinition, Client, PaymentRecord, NotificationItem } from '../../types';
-import { formatAED, calculateExpiryDate, formatDubaiDate } from '../../utils/dubaiTime';
+import {
+  formatAED,
+  calculateExpiryDate,
+  formatDubaiDate,
+  calculatePackageCheckoutBreakdown,
+} from '../../utils/dubaiTime';
 import { processStripeApiCharge, getStripe, createStripeCustomer, attachCardTokenToCustomer } from '../../services/stripeApi';
 import { setDocument, updateDocument } from '../../services/firestoreService';
 import {
@@ -19,6 +24,8 @@ import {
   Info,
   Check,
   HelpCircle,
+  TrendingUp,
+  TrendingDown,
 } from 'lucide-react';
 
 interface StripeCheckoutModalProps {
@@ -36,7 +43,21 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
   onClose,
   onSuccess,
 }) => {
-  const { packageDefinitions, purchasePackage, settings, updateSettings, addSavedCard, savedCards, promoCodes, validatePromoCode, incrementPromoCodeUsage } = useApp();
+  const {
+    packageDefinitions,
+    clientPackages,
+    leads,
+    purchasePackage,
+    upgradeOrDowngradePackage,
+    linkClientAsConvertedLead,
+    settings,
+    updateSettings,
+    addSavedCard,
+    savedCards,
+    promoCodes,
+    validatePromoCode,
+    incrementPromoCodeUsage,
+  } = useApp();
 
   const activePackageDefs = packageDefinitions.filter((p) => p.status === 'Active');
   const [activePackageDef, setActivePackageDef] = useState<PackageDefinition>(initialPackageDef);
@@ -56,6 +77,20 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
 
   const packageDef = activePackageDef || initialPackageDef;
   const clientSavedCards = savedCards.filter((c) => c.clientId === client.id);
+  const clientPriorPkgs = clientPackages.filter((p) => p.clientId === client.id);
+  const hasPriorPkg = clientPriorPkgs.length > 0;
+  const currentPriorPkg =
+    clientPriorPkgs.find((p) => p.status === 'Active') || clientPriorPkgs[0];
+  const prevPkgDef = currentPriorPkg
+    ? packageDefinitions.find((d) => d.id === currentPriorPkg.packageDefinitionId)
+    : undefined;
+  const prevBasePrice = currentPriorPkg?.basePriceAED ?? prevPkgDef?.priceAED ?? 0;
+  const resolvedChangeType: 'UPGRADE' | 'DOWNGRADE' =
+    packageDef.priceAED > prevBasePrice ||
+    (packageDef.priceAED === prevBasePrice &&
+      packageDef.sessionCount >= (prevPkgDef?.sessionCount ?? currentPriorPkg?.totalSessions ?? 0))
+      ? 'UPGRADE'
+      : 'DOWNGRADE';
   const [selectedSavedCardId, setSelectedSavedCardId] = useState<string>('NEW_CARD');
 
   const isTestMode = settings.stripeMode === 'test';
@@ -271,8 +306,14 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
             clientId: client.id,
             packageId: packageDef.id,
             packageName: packageDef.name,
-            baseAmountAED: subtotalAED,
-            vatAmountAED: vatAmountAED,
+            baseAmountAED: basePriceAED,
+            discountAmountAED,
+            ...(appliedPromoCode ? { discountCode: appliedPromoCode } : {}),
+            checkoutChargesAED,
+            ...(checkoutChargesAED > 0 ? { checkoutChargesLabel } : {}),
+            subtotalAED,
+            vatRatePercent,
+            vatAmountAED,
             amountAED: totalPayableAED,
             amountPaidAED: 0,
             outstandingBalanceAED: totalPayableAED,
@@ -281,6 +322,7 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
             transactionReference: stripeRes.stripeChargeId || `ERR-${Date.now()}`,
             stripePaymentIntentId: stripeRes.stripePaymentIntentId || stripeRes.stripeChargeId,
             status: 'Failed',
+            allotmentType: hasPriorPkg ? resolvedChangeType : 'ALLOTMENT',
             notes: `Stripe Card Declined: ${stripeRes.message}`,
             createdAt: new Date().toISOString(),
           };
@@ -307,26 +349,54 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
       const realChargeId = stripeRes.stripeChargeId || '';
       const dashboardNotice = ` • Reflected Live in Stripe Dashboard! (Charge ID: ${realChargeId})`;
 
-      const res = purchasePackage(
-        client.id,
-        packageDef.id,
-        'Stripe',
-        isRecurring,
-        { brand: selectedCard.brand, last4: selectedCard.last4 },
-        consentChecked,
-        realChargeId,
-        {
-          discountCode: appliedPromoCode,
-          discountAmountAED,
-          vatAmountAED,
-          totalAmountAED: totalPayableAED,
-        },
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        customerIdToVault
-      );
+      let sourceLeadId = client.sourceLeadId || leads.find((l) => l.convertedClientId === client.id)?.id;
+      if (!hasPriorPkg && !sourceLeadId) {
+        const linkRes = linkClientAsConvertedLead(client.id);
+        sourceLeadId = linkRes.lead?.id;
+      }
+
+      const res = hasPriorPkg
+        ? upgradeOrDowngradePackage(client.id, packageDef.id, {
+            changeType: resolvedChangeType,
+            activationMode: 'PAID',
+            paymentMethod: 'Stripe',
+            cardDetails: { brand: selectedCard.brand, last4: selectedCard.last4 },
+            isRecurring,
+            recurringConsent: consentChecked,
+            customStripeChargeId: realChargeId,
+            stripeCustomerId: customerIdToVault,
+            carryOverCredits: true,
+            promoCode: appliedPromoCode,
+            discountAmountAED,
+            checkoutChargesAED,
+            ...(checkoutChargesAED > 0 ? { checkoutChargesLabel } : {}),
+            vatRatePercent,
+          })
+        : purchasePackage(
+            client.id,
+            packageDef.id,
+            'Stripe',
+            isRecurring,
+            { brand: selectedCard.brand, last4: selectedCard.last4 },
+            consentChecked,
+            realChargeId,
+            {
+              discountCode: appliedPromoCode,
+              discountAmountAED,
+              checkoutChargesAED,
+              ...(checkoutChargesAED > 0 ? { checkoutChargesLabel } : {}),
+              vatRatePercent,
+              vatAmountAED,
+              totalAmountAED: totalPayableAED,
+              allotmentType: 'ALLOTMENT',
+              ...(sourceLeadId ? { sourceLeadId } : {}),
+            },
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            customerIdToVault
+          );
 
       setIsProcessing(false);
 
@@ -451,8 +521,14 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
             clientId: client.id,
             packageId: packageDef.id,
             packageName: packageDef.name,
-            baseAmountAED: subtotalAED,
-            vatAmountAED: vatAmountAED,
+            baseAmountAED: basePriceAED,
+            discountAmountAED,
+            ...(appliedPromoCode ? { discountCode: appliedPromoCode } : {}),
+            checkoutChargesAED,
+            ...(checkoutChargesAED > 0 ? { checkoutChargesLabel } : {}),
+            subtotalAED,
+            vatRatePercent,
+            vatAmountAED,
             amountAED: totalPayableAED,
             amountPaidAED: 0,
             outstandingBalanceAED: totalPayableAED,
@@ -461,6 +537,7 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
             transactionReference: stripeRes.stripeChargeId || `ERR-${Date.now()}`,
             stripePaymentIntentId: stripeRes.stripePaymentIntentId || stripeRes.stripeChargeId,
             status: 'Failed',
+            allotmentType: hasPriorPkg ? resolvedChangeType : 'ALLOTMENT',
             notes: `Stripe Card Declined: ${stripeRes.message}`,
             createdAt: new Date().toISOString(),
           };
@@ -501,27 +578,55 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
         });
       }
 
-      // Execute package purchase transaction in App Context with real charge ID, vaulted customer, and discount breakdown
-      const res = purchasePackage(
-        client.id,
-        packageDef.id,
-        'Stripe',
-        isRecurring,
-        { brand, last4: last4Digits },
-        consentChecked,
-        realChargeId,
-        {
-          discountCode: appliedPromoCode,
-          discountAmountAED,
-          vatAmountAED,
-          totalAmountAED: totalPayableAED,
-        },
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        customerIdToVault
-      );
+      let sourceLeadId = client.sourceLeadId || leads.find((l) => l.convertedClientId === client.id)?.id;
+      if (!hasPriorPkg && !sourceLeadId) {
+        const linkRes = linkClientAsConvertedLead(client.id);
+        sourceLeadId = linkRes.lead?.id;
+      }
+
+      // Execute package purchase OR upgrade/downgrade transaction in App Context with full breakdown
+      const res = hasPriorPkg
+        ? upgradeOrDowngradePackage(client.id, packageDef.id, {
+            changeType: resolvedChangeType,
+            activationMode: 'PAID',
+            paymentMethod: 'Stripe',
+            cardDetails: { brand, last4: last4Digits },
+            isRecurring,
+            recurringConsent: consentChecked,
+            customStripeChargeId: realChargeId,
+            stripeCustomerId: customerIdToVault,
+            carryOverCredits: true,
+            promoCode: appliedPromoCode,
+            discountAmountAED,
+            checkoutChargesAED,
+            ...(checkoutChargesAED > 0 ? { checkoutChargesLabel } : {}),
+            vatRatePercent,
+          })
+        : purchasePackage(
+            client.id,
+            packageDef.id,
+            'Stripe',
+            isRecurring,
+            { brand, last4: last4Digits },
+            consentChecked,
+            realChargeId,
+            {
+              discountCode: appliedPromoCode,
+              discountAmountAED,
+              checkoutChargesAED,
+              ...(checkoutChargesAED > 0 ? { checkoutChargesLabel } : {}),
+              vatRatePercent,
+              vatAmountAED,
+              totalAmountAED: totalPayableAED,
+              allotmentType: 'ALLOTMENT',
+              ...(sourceLeadId ? { sourceLeadId } : {}),
+            },
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            customerIdToVault
+          );
 
       setIsProcessing(false);
 
@@ -584,11 +689,20 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
   const startDate = formatDubaiDate(new Date());
   const expiryDate = calculateExpiryDate(startDate, packageDef.validityDays || 30);
 
-  // Financial Breakdown: Base Price (excl VAT) - Discount + 5% UAE VAT added separately
-  const basePriceAED = packageDef.priceAED;
-  const subtotalAED = Math.max(0, basePriceAED - discountAmountAED);
-  const vatAmountAED = Math.round(subtotalAED * 0.05 * 100) / 100;
-  const totalPayableAED = Math.round((subtotalAED + vatAmountAED) * 100) / 100;
+  // Financial Breakdown: Base Price - Discount + Separate Checkout Charges + VAT Rate (%)
+  const checkoutChargesAED = Math.max(0, Number(settings.defaultCheckoutChargeAED ?? 0));
+  const checkoutChargesLabel = settings.defaultCheckoutChargeLabel || 'Checkout Fee';
+  const vatRatePercent = Math.max(0, Number(settings.vatRatePercent ?? 5));
+  const breakdown = calculatePackageCheckoutBreakdown({
+    basePriceAED: packageDef.priceAED,
+    discountAmountAED,
+    checkoutChargesAED,
+    vatRatePercent,
+  });
+  const basePriceAED = breakdown.basePriceAED;
+  const subtotalAED = breakdown.taxableSubtotalAED;
+  const vatAmountAED = breakdown.vatAmountAED;
+  const totalPayableAED = breakdown.totalAmountAED;
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4 animate-in fade-in duration-150">
@@ -745,9 +859,19 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
 
               <div className="flex justify-between items-start gap-2">
                 <div className="min-w-0">
-                  <span className="text-[9px] sm:text-[10px] font-black uppercase text-blue-700 tracking-wider bg-blue-100 px-2 py-0.5 rounded-full border border-blue-200">
-                    Selected Package
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-[9px] sm:text-[10px] font-black uppercase text-blue-700 tracking-wider bg-blue-100 px-2 py-0.5 rounded-full border border-blue-200">
+                      {hasPriorPkg ? `PLAN ${resolvedChangeType}` : 'INITIAL ALLOTMENT'}
+                    </span>
+                    {hasPriorPkg && (
+                      <span className={`text-[9px] font-bold px-2 py-0.5 rounded-full inline-flex items-center gap-1 ${
+                        resolvedChangeType === 'UPGRADE' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                      }`}>
+                        {resolvedChangeType === 'UPGRADE' ? <TrendingUp className="w-2.5 h-2.5" /> : <TrendingDown className="w-2.5 h-2.5" />}
+                        <span>From {currentPriorPkg?.packageName}</span>
+                      </span>
+                    )}
+                  </div>
                   <h4 className="font-extrabold text-slate-900 text-sm sm:text-base mt-1 truncate">{packageDef.name}</h4>
                   <p className="text-[11px] sm:text-xs text-slate-600 font-medium">
                     {packageDef.sessionCount} Sessions • {packageDef.sessionDurationMinutes} min each
@@ -755,7 +879,9 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
                 </div>
                 <div className="text-right shrink-0">
                   <div className="text-lg sm:text-2xl font-black text-slate-950">{formatAED(totalPayableAED)}</div>
-                  <span className="text-[10px] sm:text-[11px] text-emerald-700 font-extrabold block">+5% UAE VAT Included</span>
+                  <span className="text-[10px] sm:text-[11px] text-emerald-700 font-extrabold block">
+                    Incl. {vatRatePercent}% VAT{checkoutChargesAED > 0 ? ' & Checkout Charges' : ''}
+                  </span>
                 </div>
               </div>
 
@@ -810,27 +936,34 @@ export const StripeCheckoutModal: React.FC<StripeCheckoutModalProps> = ({
                 )}
               </div>
 
-              {/* Itemized Price & VAT Breakdown */}
+              {/* Itemized Price, Separate Checkout Charges & VAT Breakdown */}
               <div className="p-2.5 sm:p-3 bg-white rounded-xl border border-slate-200 text-xs text-slate-700 space-y-1">
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="font-bold text-slate-500 uppercase">Base Price:</span>
+                  <span className="font-bold text-slate-500 uppercase">Package Base Price:</span>
                   <span className="font-bold text-slate-900">{formatAED(basePriceAED)}</span>
                 </div>
 
-                {discountPercent > 0 && (
+                {discountAmountAED > 0 && (
                   <div className="flex items-center justify-between text-[11px] text-emerald-700">
-                    <span className="font-bold uppercase">Discount ({discountPercent}%):</span>
+                    <span className="font-bold uppercase">Discount ({discountPercent > 0 ? `${discountPercent}%` : appliedPromoCode}):</span>
                     <span className="font-extrabold">- {formatAED(discountAmountAED)}</span>
                   </div>
                 )}
 
+                {checkoutChargesAED > 0 && (
+                  <div className="flex items-center justify-between text-[11px] text-indigo-800 font-bold">
+                    <span className="uppercase">{checkoutChargesLabel} (Separate):</span>
+                    <span>+ {formatAED(checkoutChargesAED)}</span>
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-100 font-bold text-slate-800">
-                  <span className="uppercase">Net Subtotal:</span>
+                  <span className="uppercase">Taxable Subtotal:</span>
                   <span>{formatAED(subtotalAED)}</span>
                 </div>
 
                 <div className="flex items-center justify-between text-[11px] text-blue-900 font-bold">
-                  <span className="uppercase">5% UAE VAT:</span>
+                  <span className="uppercase">{vatRatePercent}% UAE VAT:</span>
                   <span>+ {formatAED(vatAmountAED)}</span>
                 </div>
 

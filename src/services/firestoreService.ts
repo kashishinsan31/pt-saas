@@ -9,6 +9,8 @@ import {
   getDocsFromServer,
   getDocFromServer,
   onSnapshot,
+  query,
+  where,
   Unsubscribe,
   writeBatch,
 } from 'firebase/firestore';
@@ -182,6 +184,68 @@ export async function deleteDocument(
   } catch (error) {
     handleFirestoreError(error, `deleteDocument:${collectionName}/${docId}`);
   }
+}
+
+// Query Firestore document IDs matching a specific field value
+export async function findDocIdsByField(
+  collectionName: string,
+  field: string,
+  value: string
+): Promise<string[]> {
+  if (!collectionName || !field || !value) return [];
+  try {
+    const q = query(collection(db, collectionName), where(field, '==', value));
+    const snapshot = await getDocs(q);
+    return snapshot.docs.map((docSnap) => docSnap.id);
+  } catch (error) {
+    handleFirestoreError(error, `findDocIdsByField:${collectionName}.${field}`);
+    return [];
+  }
+}
+
+// Delete multiple documents across collections in chunked atomic batches
+export async function deleteDocumentsBatch(
+  targets: Array<{ collectionName: string; docId: string }>
+): Promise<number> {
+  const uniqueMap = new Map<string, { collectionName: string; docId: string }>();
+  for (const target of targets) {
+    if (target.collectionName && target.docId) {
+      uniqueMap.set(`${target.collectionName}::${target.docId}`, target);
+    }
+  }
+  const uniqueTargets = Array.from(uniqueMap.values());
+  if (uniqueTargets.length === 0) return 0;
+
+  const CHUNK_SIZE = 450;
+  let deletedCount = 0;
+
+  for (let i = 0; i < uniqueTargets.length; i += CHUNK_SIZE) {
+    const chunk = uniqueTargets.slice(i, i + CHUNK_SIZE);
+    try {
+      const batch = writeBatch(db);
+      for (const { collectionName, docId } of chunk) {
+        batch.delete(doc(db, collectionName, docId));
+      }
+      await batch.commit();
+      deletedCount += chunk.length;
+    } catch (error) {
+      handleFirestoreError(error, `deleteDocumentsBatch:chunk_${i}`);
+      const err = error as { code?: string };
+      if (err?.code === 'permission-denied') {
+        throw error;
+      }
+      for (const { collectionName, docId } of chunk) {
+        try {
+          await deleteDoc(doc(db, collectionName, docId));
+          deletedCount += 1;
+        } catch (singleErr) {
+          handleFirestoreError(singleErr, `deleteDocumentsBatchFallback:${collectionName}/${docId}`);
+        }
+      }
+    }
+  }
+
+  return deletedCount;
 }
 
 // Seed initial dataset to Firestore if collection is empty

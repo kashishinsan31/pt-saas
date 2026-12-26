@@ -9,6 +9,7 @@ import { BellRing, CheckCircle2, X } from 'lucide-react';
 
 // Module Imports
 import { AdminDashboard } from './components/admin/AdminDashboard';
+import { LeadsModule } from './components/admin/LeadsModule';
 import { ClientsModule } from './components/admin/ClientsModule';
 import { TrainersModule } from './components/admin/TrainersModule';
 import { PackagesModule } from './components/admin/PackagesModule';
@@ -58,6 +59,8 @@ function MainAppContent() {
       switch (activeTab) {
         case 'dashboard':
           return <AdminDashboard onNavigateTab={(tab) => setActiveTab(tab as any)} />;
+        case 'leads':
+          return <LeadsModule />;
         case 'clients':
           return <ClientsModule />;
         case 'trainers':

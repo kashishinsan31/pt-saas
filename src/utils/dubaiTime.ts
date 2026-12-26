@@ -251,3 +251,128 @@ export function canMarkSessionCompleted(
   // Past dates or valid time window on current date
   return { allowed: true };
 }
+
+/**
+ * Returns year, month (1-12), and day (1-31) for the current instant in Asia/Dubai.
+ */
+export function getCurrentDubaiYMD(now: Date = new Date()): { year: number; month: number; day: number } {
+  const todayStr = formatDubaiDate(now);
+  const [y, m, d] = todayStr.split('-').map((n) => parseInt(n, 10));
+  return { year: y, month: m, day: d };
+}
+
+/**
+ * Parses month (1-12) and day (1-31) from a YYYY-MM-DD DOB string safely.
+ */
+export function parseDobMonthDay(dobStr?: string): { month: number; day: number } | null {
+  if (!dobStr) return null;
+  const match = /^\d{4}-(\d{2})-(\d{2})/.exec(dobStr.trim());
+  if (!match) return null;
+  const month = parseInt(match[1], 10);
+  const day = parseInt(match[2], 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  return { month, day };
+}
+
+/**
+ * Returns true if the given YYYY-MM-DD date of birth falls on today's month & day in Asia/Dubai.
+ */
+export function isBirthdayToday(dobStr?: string, now: Date = new Date()): boolean {
+  const dob = parseDobMonthDay(dobStr);
+  if (!dob) return false;
+  const today = getCurrentDubaiYMD(now);
+  return dob.month === today.month && dob.day === today.day;
+}
+
+/**
+ * Returns true if the given YYYY-MM-DD date of birth falls within the current calendar month in Asia/Dubai.
+ */
+export function isBirthdayMonth(dobStr?: string, now: Date = new Date()): boolean {
+  const dob = parseDobMonthDay(dobStr);
+  if (!dob) return false;
+  const today = getCurrentDubaiYMD(now);
+  return dob.month === today.month;
+}
+
+/**
+ * Returns the first day, last day, year, month number, and month name for the current Dubai month.
+ */
+export function getCurrentDubaiMonthInfo(now: Date = new Date()): {
+  year: number;
+  month: number;
+  monthName: string;
+  firstDay: string;
+  lastDay: string;
+} {
+  const { year, month } = getCurrentDubaiYMD(now);
+  const monthPad = String(month).padStart(2, '0');
+  const lastDayNum = new Date(year, month, 0).getDate();
+  const monthName = new Intl.DateTimeFormat('en-US', {
+    month: 'long',
+    timeZone: DUBAI_TIMEZONE,
+  }).format(now);
+  return {
+    year,
+    month,
+    monthName,
+    firstDay: `${year}-${monthPad}-01`,
+    lastDay: `${year}-${monthPad}-${String(lastDayNum).padStart(2, '0')}`,
+  };
+}
+
+/**
+ * Normalizes a phone number to international digits (no '+') suitable for Meta WhatsApp Cloud API & wa.me links.
+ */
+export function formatPhoneForWhatsApp(phone: string, defaultCountryCode: string = '971'): string {
+  let digits = (phone || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  } else if (digits.startsWith('0') && defaultCountryCode) {
+    digits = `${defaultCountryCode.replace(/[^0-9]/g, '')}${digits.slice(1)}`;
+  }
+  return digits;
+}
+
+/**
+ * Unified checkout billing breakdown:
+ * Base Price (excl. VAT) - Discount + Separate Checkout Charges = Taxable Subtotal + VAT% = Total Payable
+ */
+export function calculatePackageCheckoutBreakdown(params: {
+  basePriceAED: number;
+  discountAmountAED?: number;
+  checkoutChargesAED?: number;
+  vatRatePercent?: number;
+}): {
+  basePriceAED: number;
+  discountAmountAED: number;
+  planNetAED: number;
+  checkoutChargesAED: number;
+  taxableSubtotalAED: number;
+  vatRatePercent: number;
+  vatAmountAED: number;
+  totalAmountAED: number;
+} {
+  const round2 = (v: number) => Math.round((Number.isFinite(v) ? v : 0) * 100) / 100;
+  const basePriceAED = Math.max(0, round2(params.basePriceAED || 0));
+  const discountAmountAED = Math.min(basePriceAED, Math.max(0, round2(params.discountAmountAED || 0)));
+  const planNetAED = Math.max(0, round2(basePriceAED - discountAmountAED));
+  const checkoutChargesAED = Math.max(0, round2(params.checkoutChargesAED || 0));
+  const taxableSubtotalAED = Math.max(0, round2(planNetAED + checkoutChargesAED));
+  const vatRatePercent = params.vatRatePercent !== undefined ? Math.max(0, round2(params.vatRatePercent)) : 5;
+  const vatAmountAED = round2((taxableSubtotalAED * vatRatePercent) / 100);
+  const totalAmountAED = round2(taxableSubtotalAED + vatAmountAED);
+
+  return {
+    basePriceAED,
+    discountAmountAED,
+    planNetAED,
+    checkoutChargesAED,
+    taxableSubtotalAED,
+    vatRatePercent,
+    vatAmountAED,
+    totalAmountAED,
+  };
+}
+
+

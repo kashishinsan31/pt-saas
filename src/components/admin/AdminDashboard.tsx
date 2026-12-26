@@ -1,6 +1,6 @@
 import React from 'react';
 import { useApp } from '../../context/AppContext';
-import { formatAED, formatDubaiDate, getDaysRemaining } from '../../utils/dubaiTime';
+import { formatAED, formatDubaiDate, getDaysRemaining, isBirthdayMonth, isBirthdayToday, getCurrentDubaiMonthInfo } from '../../utils/dubaiTime';
 import { DashboardSlider } from '../common/DashboardSlider';
 import {
   Users,
@@ -17,6 +17,9 @@ import {
   ShieldCheck,
   Sparkles,
   Zap,
+  Cake,
+  Gift,
+  Target,
 } from 'lucide-react';
 
 interface AdminDashboardProps {
@@ -26,6 +29,7 @@ interface AdminDashboardProps {
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigateTab }) => {
   const {
     clients,
+    leads,
     trainers,
     clientPackages,
     bookings,
@@ -33,6 +37,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigateTab })
     subscriptions,
     auditLogs,
   } = useApp();
+
+  const dubaiMonthInfo = getCurrentDubaiMonthInfo();
+  const birthdaysTodayCount =
+    clients.filter((c) => isBirthdayToday(c.dateOfBirth)).length +
+    leads.filter((l) => isBirthdayToday(l.dateOfBirth)).length;
+  const birthdaysMonthCount =
+    clients.filter((c) => isBirthdayMonth(c.dateOfBirth)).length +
+    leads.filter((l) => isBirthdayMonth(l.dateOfBirth)).length;
+  const activeLeadsCount = leads.filter((l) => l.stage !== 'Converted' && l.stage !== 'Lost').length;
 
   const todayStr = formatDubaiDate(new Date());
 
@@ -100,6 +113,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigateTab })
         >
           <Zap className="w-4 h-4 fill-slate-950" />
           <span>Launch Operations Hub</span>
+        </button>
+      </div>
+
+      {/* Lead CRM & Birthday Wishes Quick Card */}
+      <div className="bg-white border border-rose-200 rounded-2xl p-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center space-x-3.5">
+          <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-rose-500 to-amber-500 text-white flex items-center justify-center shrink-0 shadow-sm">
+            <Cake className="w-5 h-5" />
+          </div>
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-black text-slate-900 text-sm">Leads, WhatsApp SMS & Birthday Hub</span>
+              {birthdaysTodayCount > 0 && (
+                <span className="text-[10px] font-black bg-rose-100 text-rose-800 px-2 py-0.5 rounded-full border border-rose-200">
+                  {birthdaysTodayCount} Birthday Today!
+                </span>
+              )}
+              <span className="text-[10px] font-bold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full border border-amber-200">
+                {birthdaysMonthCount} in {dubaiMonthInfo.monthName}
+              </span>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              {activeLeadsCount} active leads in pipeline • Send WhatsApp Cloud API messages, birthday wishes & birthday-month promo offers.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => onNavigateTab('leads')}
+          className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs flex items-center justify-center space-x-1.5 shrink-0 cursor-pointer"
+        >
+          <Target className="w-4 h-4" />
+          <span>Open Leads & Birthdays</span>
+          <ArrowRight className="w-3.5 h-3.5" />
         </button>
       </div>
 

@@ -1,7 +1,15 @@
 import React, { useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { Client, HealthIssueNote } from '../../types';
-import { formatAED, formatReadableDate, calculateExpiryDate, formatDubaiDate, formatDubaiTime } from '../../utils/dubaiTime';
+import {
+  formatAED,
+  formatReadableDate,
+  calculateExpiryDate,
+  formatDubaiDate,
+  formatDubaiTime,
+  formatDubaiDateTime,
+  calculatePackageCheckoutBreakdown,
+} from '../../utils/dubaiTime';
 import { HealthDeclarationModal } from '../common/HealthDeclarationModal';
 import { AddHealthIssueModal } from '../common/AddHealthIssueModal';
 import {
@@ -40,6 +48,12 @@ import {
   Tag,
   Copy,
   ArrowRightLeft,
+  TrendingUp,
+  TrendingDown,
+  Link2,
+  UserCheck,
+  Percent,
+  Receipt,
 } from 'lucide-react';
 
 export const ClientsModule: React.FC = () => {
@@ -48,18 +62,31 @@ export const ClientsModule: React.FC = () => {
     users,
     clients,
     trainers,
+    leads,
     packageDefinitions,
     clientPackages,
+    packageChangeHistory,
     bookings,
     payments,
+    subscriptions,
+    savedCards,
+    transactions,
+    notifications,
+    settings,
     addClient,
     updateClient,
     deactivateClient,
+    deleteClientWithData,
     setUserPassword,
     deleteClientHealthIssue,
     updateClientHealthIssue,
     extendPackageExpiry,
-    switchClientPackage,
+    upgradeOrDowngradePackage,
+    purchasePackage,
+    createDuePackage,
+    linkClientAsConvertedLead,
+    validatePromoCode,
+    settlePendingPaymentByAdmin,
   } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -171,23 +198,48 @@ export const ClientsModule: React.FC = () => {
     setIsEditModalOpen(false);
   };
 
-  // Switch Plan State & Handler (Admin Only)
+  const isLeadConverted = (c: Client) =>
+    Boolean(
+      c.sourceLeadId ||
+        leads.some(
+          (l) =>
+            l.stage === 'Converted' &&
+            (l.convertedClientId === c.id || (c.email && l.email && l.email.toLowerCase() === c.email.toLowerCase()))
+        )
+    );
+
+  const hasPriorPackage = (clientId: string) =>
+    clientPackages.some((p) => p.clientId === clientId);
+
+  // Plan Allotment & Upgrade/Downgrade Modal State (Admin Only)
   const [isSwitchModalOpen, setIsSwitchModalOpen] = useState(false);
   const [switchTargetClient, setSwitchTargetClient] = useState<Client | null>(null);
   const [switchPackageDefId, setSwitchPackageDefId] = useState('');
   const [switchCarryOver, setSwitchCarryOver] = useState(true);
   const [switchActivationMode, setSwitchActivationMode] = useState<'PAID' | 'DUE'>('PAID');
   const [switchPaymentMethod, setSwitchPaymentMethod] = useState<'Card' | 'Cash' | 'Bank Transfer'>('Card');
-  const [switchFeedback, setSwitchFeedback] = useState<string | null>(null);
+  const [switchCheckoutChargesAED, setSwitchCheckoutChargesAED] = useState<string>('0');
+  const [switchCheckoutChargesLabel, setSwitchCheckoutChargesLabel] = useState<string>('Registration / Checkout Charge');
+  const [switchVatRatePercent, setSwitchVatRatePercent] = useState<string>('5');
+  const [switchPromoCode, setSwitchPromoCode] = useState<string>('');
+  const [switchNotes, setSwitchNotes] = useState<string>('');
+  const [switchFeedback, setSwitchFeedback] = useState<{ success: boolean; message: string } | null>(null);
 
   const openSwitchPlanModal = (client: Client) => {
     setSwitchTargetClient(client);
     const activePkg = clientPackages.find((p) => p.clientId === client.id && p.status === 'Active');
-    const defaultDef = packageDefinitions.find((p) => p.id !== activePkg?.packageDefinitionId && p.status === 'Active') || packageDefinitions[0];
+    const defaultDef =
+      packageDefinitions.find((p) => p.id !== activePkg?.packageDefinitionId && p.status === 'Active') ||
+      packageDefinitions[0];
     setSwitchPackageDefId(defaultDef?.id || '');
     setSwitchCarryOver(true);
     setSwitchActivationMode('PAID');
     setSwitchPaymentMethod('Card');
+    setSwitchCheckoutChargesAED(String(settings.defaultCheckoutChargeAED ?? 0));
+    setSwitchCheckoutChargesLabel(settings.defaultCheckoutChargeLabel || 'Registration / Checkout Charge');
+    setSwitchVatRatePercent(String(settings.vatRatePercent ?? 5));
+    setSwitchPromoCode('');
+    setSwitchNotes('');
     setSwitchFeedback(null);
     setIsSwitchModalOpen(true);
   };
@@ -196,20 +248,163 @@ export const ClientsModule: React.FC = () => {
     e.preventDefault();
     if (!switchTargetClient || !switchPackageDefId) return;
 
-    const res = switchClientPackage(switchTargetClient.id, switchPackageDefId, {
-      activationMode: switchActivationMode,
-      paymentMethod: switchPaymentMethod,
-      carryOverCredits: switchCarryOver,
+    const latestClient = clients.find((c) => c.id === switchTargetClient.id) || switchTargetClient;
+    const isInitialAllotment = !hasPriorPackage(latestClient.id);
+    const selectedDef = packageDefinitions.find((p) => p.id === switchPackageDefId);
+    if (!selectedDef) return;
+
+    const chargesNum = Math.max(0, Number(switchCheckoutChargesAED) || 0);
+    const vatNum = Math.max(0, Number(switchVatRatePercent) || 0);
+    const promoClean = switchPromoCode.trim().toUpperCase();
+    const promoCheck = promoClean
+      ? validatePromoCode(promoClean, selectedDef.priceAED, selectedDef.id)
+      : null;
+    if (promoClean && promoCheck && !promoCheck.isValid) {
+      setSwitchFeedback({ success: false, message: promoCheck.errorMessage || 'Invalid promo code.' });
+      return;
+    }
+
+    const discountAmt = promoCheck?.isValid ? promoCheck.discountAmountAED : 0;
+    const breakdown = calculatePackageCheckoutBreakdown({
+      basePriceAED: selectedDef.priceAED,
+      discountAmountAED: discountAmt,
+      checkoutChargesAED: chargesNum,
+      vatRatePercent: vatNum,
     });
 
+    let res: { success: boolean; message: string };
+
+    if (isInitialAllotment) {
+      if (switchActivationMode === 'PAID') {
+        res = purchasePackage(
+          latestClient.id,
+          switchPackageDefId,
+          switchPaymentMethod,
+          false,
+          undefined,
+          false,
+          undefined,
+          {
+            ...(promoClean ? { discountCode: promoClean } : {}),
+            discountAmountAED: breakdown.discountAmountAED,
+            checkoutChargesAED: breakdown.checkoutChargesAED,
+            ...(chargesNum > 0 ? { checkoutChargesLabel: switchCheckoutChargesLabel.trim() || 'Checkout Fee' } : {}),
+            vatRatePercent: breakdown.vatRatePercent,
+            vatAmountAED: breakdown.vatAmountAED,
+            totalAmountAED: breakdown.totalAmountAED,
+            allotmentType: 'ALLOTMENT',
+            ...(latestClient.sourceLeadId ? { sourceLeadId: latestClient.sourceLeadId } : {}),
+            ...(switchNotes.trim() ? { notes: switchNotes.trim() } : {}),
+          }
+        );
+      } else {
+        res = createDuePackage(latestClient.id, switchPackageDefId, {
+          ...(latestClient.sourceLeadId ? { sourceLeadId: latestClient.sourceLeadId } : {}),
+          ...(switchNotes.trim() ? { notes: switchNotes.trim() } : {}),
+          discountInfo: {
+            ...(promoClean ? { discountCode: promoClean } : {}),
+            discountAmountAED: breakdown.discountAmountAED,
+            checkoutChargesAED: breakdown.checkoutChargesAED,
+            ...(chargesNum > 0 ? { checkoutChargesLabel: switchCheckoutChargesLabel.trim() || 'Checkout Fee' } : {}),
+            vatRatePercent: breakdown.vatRatePercent,
+            vatAmountAED: breakdown.vatAmountAED,
+            totalAmountAED: breakdown.totalAmountAED,
+          },
+        });
+      }
+    } else {
+      res = upgradeOrDowngradePackage(latestClient.id, switchPackageDefId, {
+        activationMode: switchActivationMode,
+        paymentMethod: switchPaymentMethod,
+        carryOverCredits: switchCarryOver,
+        ...(promoClean ? { promoCode: promoClean, discountAmountAED: breakdown.discountAmountAED } : {}),
+        checkoutChargesAED: breakdown.checkoutChargesAED,
+        ...(chargesNum > 0 ? { checkoutChargesLabel: switchCheckoutChargesLabel.trim() || 'Checkout Fee' } : {}),
+        vatRatePercent: breakdown.vatRatePercent,
+        ...(switchNotes.trim() ? { notes: switchNotes.trim() } : {}),
+      });
+    }
+
+    setSwitchFeedback({ success: res.success, message: res.message });
     if (res.success) {
-      setSwitchFeedback(res.message);
       setTimeout(() => {
         setIsSwitchModalOpen(false);
         setSwitchFeedback(null);
       }, 2200);
+    }
+  };
+
+  // Delete Client & All Data State & Handlers (Admin Only)
+  const [deleteTargetClient, setDeleteTargetClient] = useState<Client | null>(null);
+  const [deleteConfirmChecked, setDeleteConfirmChecked] = useState(false);
+  const [isDeletingClient, setIsDeletingClient] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteSuccessMsg, setDeleteSuccessMsg] = useState<string | null>(null);
+
+  const openDeleteClientModal = (client: Client) => {
+    if (currentUser?.role !== 'admin') return;
+    setDeleteTargetClient(client);
+    setDeleteConfirmChecked(false);
+    setDeleteError(null);
+  };
+
+  const getClientDeletionSummary = (client: Client) => {
+    const clientBookingIds = new Set(
+      bookings.filter((b) => b.clientId === client.id).map((b) => b.id)
+    );
+    const matchedClientUsers = users.filter(
+      (u) =>
+        u.role === 'client' &&
+        (u.associatedId === client.id ||
+          (client.userId && u.id === client.userId) ||
+          (client.email && u.email.trim().toLowerCase() === client.email.trim().toLowerCase()))
+    );
+    const clientUserIds = new Set(matchedClientUsers.map((u) => u.id));
+
+    return {
+      packagesCount: clientPackages.filter((p) => p.clientId === client.id).length,
+      bookingsCount: clientBookingIds.size,
+      paymentsCount: payments.filter((p) => p.clientId === client.id).length,
+      subscriptionsCount: subscriptions.filter((s) => s.clientId === client.id).length,
+      savedCardsCount: savedCards.filter((c) => c.clientId === client.id).length,
+      transactionsCount: transactions.filter((t) => t.clientId === client.id).length,
+      notificationsCount: notifications.filter(
+        (n) =>
+          n.userId === client.id ||
+          clientUserIds.has(n.userId) ||
+          (n.bookingId ? clientBookingIds.has(n.bookingId) : false)
+      ).length,
+      healthItemsCount:
+        (client.healthIssues?.length || 0) +
+        (client.bodyMetrics?.length || 0) +
+        (client.healthDeclaration?.signed ? 1 : 0),
+      userAccountsCount: matchedClientUsers.length,
+    };
+  };
+
+  const handleConfirmDeleteClient = async () => {
+    if (!deleteTargetClient || !deleteConfirmChecked || isDeletingClient) return;
+    setIsDeletingClient(true);
+    setDeleteError(null);
+
+    const targetId = deleteTargetClient.id;
+    const res = await deleteClientWithData(targetId);
+
+    setIsDeletingClient(false);
+    if (res.success) {
+      setDeleteTargetClient(null);
+      setDeleteConfirmChecked(false);
+      if (selectedClient?.id === targetId) {
+        setSelectedClient(null);
+        setIsEditModalOpen(false);
+      }
+      if (switchTargetClient?.id === targetId) {
+        setSwitchTargetClient(null);
+        setIsSwitchModalOpen(false);
+      }
+      setDeleteSuccessMsg(res.message);
     } else {
-      setSwitchFeedback(res.message);
+      setDeleteError(res.message);
     }
   };
 
@@ -311,6 +506,22 @@ export const ClientsModule: React.FC = () => {
           </button>
         )}
       </div>
+
+      {deleteSuccessMsg && (
+        <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 px-4 py-3 rounded-2xl flex items-center justify-between gap-3 text-xs font-semibold shadow-xs">
+          <div className="flex items-center space-x-2">
+            <CheckCircle className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{deleteSuccessMsg}</span>
+          </div>
+          <button
+            onClick={() => setDeleteSuccessMsg(null)}
+            className="text-emerald-700 hover:text-emerald-900 p-1 rounded-lg hover:bg-emerald-100 transition-colors cursor-pointer"
+            title="Dismiss"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Search & Filter Toolbar */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
@@ -488,15 +699,31 @@ export const ClientsModule: React.FC = () => {
                       </div>
                     </div>
 
-                    {/* Active Package Box */}
+                    {/* Lead Conversion & Package Box */}
                     <div className="bg-emerald-50/80 p-3 rounded-xl border border-emerald-200/80">
                       <div className="flex items-center justify-between text-[10px] font-extrabold text-emerald-950 uppercase tracking-wider">
-                        <span>Active Package Box</span>
-                        <span>Wallet Status</span>
+                        <span>Package & Lead Link</span>
+                        {isLeadConverted(client) ? (
+                          <span className="text-emerald-700 bg-white px-1.5 py-0.5 rounded border border-emerald-200 inline-flex items-center gap-1">
+                            <UserCheck className="w-2.5 h-2.5" />
+                            <span>Lead Converted</span>
+                          </span>
+                        ) : (
+                          <span className="text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded border border-amber-300">
+                            Unlinked Lead
+                          </span>
+                        )}
                       </div>
                       {activePkg ? (
                         <div className="mt-1.5 space-y-1">
-                          <div className="font-black text-slate-900 text-xs">{activePkg.packageName}</div>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-black text-slate-900 text-xs truncate">{activePkg.packageName}</span>
+                            {activePkg.allotmentType && (
+                              <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 shrink-0">
+                                {activePkg.allotmentType}
+                              </span>
+                            )}
+                          </div>
                           <div className="flex items-center justify-between text-[11px]">
                             <span className="font-extrabold text-emerald-700">
                               {activePkg.remainingSessions} / {activePkg.totalSessions} Sessions Left
@@ -505,7 +732,9 @@ export const ClientsModule: React.FC = () => {
                           </div>
                         </div>
                       ) : (
-                        <div className="text-[11px] text-slate-400 italic mt-1">No active training package</div>
+                        <div className="text-[11px] text-slate-500 italic mt-1">
+                          {hasPriorPackage(client.id) ? 'Prior package closed — Upgrade/Downgrade available' : 'No package allotted yet'}
+                        </div>
                       )}
                     </div>
                   </div>
@@ -527,8 +756,8 @@ export const ClientsModule: React.FC = () => {
                       <div className="flex items-center space-x-1 shrink-0">
                         <button
                           onClick={() => openSwitchPlanModal(client)}
-                          className="p-2 text-blue-600 hover:text-blue-900 hover:bg-blue-50 rounded-xl transition-colors border border-blue-200"
-                          title="Switch / Change Plan"
+                          className="p-2 text-blue-600 hover:text-blue-900 hover:bg-blue-50 rounded-xl transition-colors border border-blue-200 cursor-pointer"
+                          title={hasPriorPackage(client.id) ? 'Upgrade / Downgrade Plan Only' : 'Allot Initial Package (Converted Lead)'}
                         >
                           <ArrowRightLeft className="w-4 h-4" />
                         </button>
@@ -547,12 +776,19 @@ export const ClientsModule: React.FC = () => {
                           }
                           className={`p-2 rounded-xl transition-colors border ${
                             client.status === 'Active'
-                              ? 'text-red-600 hover:bg-red-50 border-red-200'
+                              ? 'text-amber-600 hover:bg-amber-50 border-amber-200'
                               : 'text-emerald-600 hover:bg-emerald-50 border-emerald-200'
                           }`}
                           title={client.status === 'Active' ? 'Deactivate' : 'Activate'}
                         >
                           {client.status === 'Active' ? <Archive className="w-4 h-4" /> : <CheckCircle className="w-4 h-4" />}
+                        </button>
+                        <button
+                          onClick={() => openDeleteClientModal(client)}
+                          className="p-2 rounded-xl transition-colors border border-red-200 text-red-600 hover:bg-red-600 hover:text-white hover:border-red-600 cursor-pointer"
+                          title="Delete Client & All Data"
+                        >
+                          <Trash2 className="w-4 h-4" />
                         </button>
                       </div>
                     )}
@@ -627,27 +863,49 @@ export const ClientsModule: React.FC = () => {
                         <td className="py-3.5 px-4">
                           {activePkg ? (
                             <div>
-                              <span className="font-bold text-emerald-800">{activePkg.packageName}</span>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-bold text-emerald-800">{activePkg.packageName}</span>
+                                {activePkg.allotmentType && (
+                                  <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-blue-100 text-blue-800">
+                                    {activePkg.allotmentType}
+                                  </span>
+                                )}
+                              </div>
                               <div className="text-[10px] text-slate-600 mt-0.5">
                                 Remaining: <strong className="text-emerald-700">{activePkg.remainingSessions}</strong> / {activePkg.totalSessions} sessions
                               </div>
                               <div className="text-[10px] text-amber-700 font-medium">Expires: {activePkg.expiryDate}</div>
                             </div>
                           ) : (
-                            <span className="text-slate-400 italic text-[11px]">No active package</span>
+                            <span className="text-slate-400 italic text-[11px]">
+                              {hasPriorPackage(client.id) ? 'Upgrade / Downgrade ready' : 'No active package'}
+                            </span>
                           )}
                         </td>
 
                         <td className="py-3.5 px-4">
-                          <span
-                            className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
-                              client.status === 'Active'
-                                ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                                : 'bg-slate-100 text-slate-600 border border-slate-200'
-                            }`}
-                          >
-                            {client.status}
-                          </span>
+                          <div className="space-y-1">
+                            <span
+                              className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold ${
+                                client.status === 'Active'
+                                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                  : 'bg-slate-100 text-slate-600 border border-slate-200'
+                              }`}
+                            >
+                              {client.status}
+                            </span>
+                            <div>
+                              {isLeadConverted(client) ? (
+                                <span className="text-[9px] font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200">
+                                  Lead Linked
+                                </span>
+                              ) : (
+                                <span className="text-[9px] font-bold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
+                                  No Lead Link
+                                </span>
+                              )}
+                            </div>
+                          </div>
                         </td>
 
                         <td className="py-3.5 px-4 text-right">
@@ -667,8 +925,8 @@ export const ClientsModule: React.FC = () => {
                               <>
                                 <button
                                   onClick={() => openSwitchPlanModal(client)}
-                                  className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors"
-                                  title="Switch / Change Plan"
+                                  className="p-1.5 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
+                                  title={hasPriorPackage(client.id) ? 'Upgrade / Downgrade Plan Only' : 'Allot Initial Package (Converted Lead)'}
                                 >
                                   <ArrowRightLeft className="w-4 h-4" />
                                 </button>
@@ -687,7 +945,7 @@ export const ClientsModule: React.FC = () => {
                                   }
                                   className={`p-1.5 rounded-lg transition-colors ${
                                     client.status === 'Active'
-                                      ? 'text-red-600 hover:bg-red-50'
+                                      ? 'text-amber-600 hover:bg-amber-50'
                                       : 'text-emerald-600 hover:bg-emerald-50'
                                   }`}
                                   title={client.status === 'Active' ? 'Deactivate Client' : 'Activate Client'}
@@ -697,6 +955,13 @@ export const ClientsModule: React.FC = () => {
                                   ) : (
                                     <CheckCircle className="w-4 h-4" />
                                   )}
+                                </button>
+                                <button
+                                  onClick={() => openDeleteClientModal(client)}
+                                  className="p-1.5 rounded-lg transition-colors text-red-600 hover:bg-red-600 hover:text-white cursor-pointer"
+                                  title="Delete Client & All Data"
+                                >
+                                  <Trash2 className="w-4 h-4" />
                                 </button>
                               </>
                             )}
@@ -885,6 +1150,68 @@ export const ClientsModule: React.FC = () => {
                         'No specific notes recorded.'}
                     </div>
                   </div>
+
+                  {/* Lead Origin & Package Lifecycle Link */}
+                  {(() => {
+                    const liveClient = currentSelectedClient || selectedClient;
+                    const converted = isLeadConverted(liveClient);
+                    const matchedLead = leads.find(
+                      (l) =>
+                        l.id === liveClient.sourceLeadId ||
+                        l.convertedClientId === liveClient.id
+                    );
+                    return (
+                      <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${converted ? 'bg-emerald-50/70 border-emerald-200' : 'bg-amber-50/80 border-amber-300'}`}>
+                        <div>
+                          <div className="font-extrabold text-xs flex items-center gap-1.5 text-slate-900">
+                            <UserCheck className={`w-4 h-4 shrink-0 ${converted ? 'text-emerald-600' : 'text-amber-600'}`} />
+                            <span>
+                              {converted
+                                ? `Converted Lead Origin Verified (${liveClient.sourceLeadId || matchedLead?.id || 'Linked'})`
+                                : 'Lead Conversion Required Before Initial Package Allotment'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-600 mt-0.5">
+                            {converted
+                              ? `Source: ${matchedLead?.source || 'Lead Management'}${(liveClient.convertedFromLeadAt || matchedLead?.updatedAt) ? ` • Converted ${formatDubaiDateTime(liveClient.convertedFromLeadAt || matchedLead!.updatedAt!)}` : ''}. Packages follow Upgrade/Downgrade history lifecycle.`
+                              : 'Direct clients must be linked as a Converted Lead before their initial package can be allotted.'}
+                          </p>
+                        </div>
+                        {currentUser?.role === 'admin' && !converted && (
+                          <button
+                            type="button"
+                            onClick={() => linkClientAsConvertedLead(liveClient.id)}
+                            className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 shrink-0 cursor-pointer"
+                          >
+                            <Link2 className="w-3.5 h-3.5" />
+                            <span>Link as Converted Lead</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {currentUser?.role === 'admin' && (
+                    <div className="bg-red-50/80 p-4 rounded-2xl border border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <div className="font-extrabold text-red-900 text-xs flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+                          <span>Danger Zone — Permanent Client Removal</span>
+                        </div>
+                        <p className="text-[11px] text-red-700 mt-0.5">
+                          Permanently delete this client and all packages, bookings, payments, subscriptions, cards, health logs, and portal access.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openDeleteClientModal(selectedClient)}
+                        className="px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold text-xs shadow-xs flex items-center justify-center space-x-1.5 transition-colors shrink-0 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete Client & All Data</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1187,95 +1514,221 @@ export const ClientsModule: React.FC = () => {
               )}
 
 
-              {activeProfileTab === 'package' && (
-                <div className="space-y-4">
-                  {/* Plan Switcher Bar */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200/80 p-4 rounded-2xl shadow-xs">
-                    <div>
-                      <div className="font-extrabold text-blue-950 text-sm flex items-center space-x-2">
-                        <span>Personal Training Plan Management</span>
-                        <span className="bg-blue-600 text-white text-[10px] px-2 py-0.5 rounded-full font-bold">Admin Authority</span>
-                      </div>
-                      <div className="text-xs text-blue-700 mt-0.5">
-                        Upgrade, switch plans with 5% VAT calculation, or extend session validity.
-                      </div>
-                    </div>
-                    {currentUser?.role === 'admin' && (
-                      <button
-                        type="button"
-                        onClick={() => openSwitchPlanModal(selectedClient)}
-                        className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs rounded-xl shadow-md flex items-center justify-center space-x-1.5 transition-all hover:scale-102 cursor-pointer shrink-0"
-                      >
-                        <ArrowRightLeft className="w-4 h-4" />
-                        <span>Switch Client Plan</span>
-                      </button>
-                    )}
-                  </div>
+              {activeProfileTab === 'package' && (() => {
+                const liveClient = currentSelectedClient || selectedClient;
+                const clientHasPkg = hasPriorPackage(liveClient.id);
+                const clientHistory = packageChangeHistory.filter((h) => h.clientId === liveClient.id);
 
-                  {clientPackages
-                    .filter((p) => p.clientId === selectedClient.id)
-                    .map((pkg) => (
-                      <div key={pkg.id} className="bg-slate-50 p-4 rounded-xl border border-slate-200 text-xs">
-                        <div className="flex justify-between items-start">
-                          <div>
-                            <span className="font-extrabold text-slate-900 text-sm">{pkg.packageName}</span>
-                            <div className="text-slate-500 text-[11px] mt-0.5">Package ID: {pkg.id}</div>
-                          </div>
-                          <span
-                            className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] ${
-                              pkg.status === 'Active'
-                                ? 'bg-emerald-100 text-emerald-800'
-                                : pkg.status === 'Expired'
-                                ? 'bg-red-100 text-red-800'
-                                : 'bg-slate-200 text-slate-700'
-                            }`}
-                          >
-                            {pkg.status}
+                return (
+                  <div className="space-y-4">
+                    {/* Plan Switcher / Initial Allotment Bar */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200/80 p-4 rounded-2xl shadow-xs">
+                      <div>
+                        <div className="font-extrabold text-blue-950 text-sm flex items-center space-x-2">
+                          <span>{clientHasPkg ? 'Plan Upgrade / Downgrade Only' : 'Initial Package Allotment'}</span>
+                          <span className="bg-blue-600 text-white text-[10px] px-2 py-0.5 rounded-full font-bold">
+                            {clientHasPkg ? 'History Tracked' : 'Lead Gate'}
                           </span>
                         </div>
-
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3 pt-3 border-t border-slate-200 text-center">
-                          <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-between items-center min-h-[52px]">
-                            <div className="text-[10px] text-slate-500 font-extrabold uppercase">TOTAL</div>
-                            <div className="font-black text-slate-900 mt-1">{pkg.totalSessions}</div>
-                          </div>
-                          <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-between items-center min-h-[52px]">
-                            <div className="text-[10px] text-slate-500 font-extrabold uppercase">COMPLETED</div>
-                            <div className="font-black text-blue-700 mt-1">{pkg.completedSessions}</div>
-                          </div>
-                          <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-between items-center min-h-[52px]">
-                            <div className="text-[10px] text-slate-500 font-extrabold uppercase">REMAINING</div>
-                            <div className="font-black text-emerald-700 mt-1">{pkg.remainingSessions}</div>
-                          </div>
-                          <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-between items-center min-h-[52px]">
-                            <div className="text-[10px] text-slate-500 font-extrabold uppercase">EXPIRED</div>
-                            <div className="font-black text-red-600 mt-1">{pkg.expiredSessions}</div>
-                          </div>
-                        </div>
-
-                        <div className="mt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-500 pt-2 border-t border-slate-200">
-                          <div>
-                            <span>Start: {pkg.startDate}</span> • <span className="font-bold text-amber-800">Expiry Date: {pkg.expiryDate}</span>
-                          </div>
-                          {currentUser?.role === 'admin' && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const baseDate = pkg.expiryDate < formatDubaiDate(new Date()) ? formatDubaiDate(new Date()) : pkg.expiryDate;
-                                const newExpiry = calculateExpiryDate(baseDate, 30);
-                                extendPackageExpiry(pkg.id, newExpiry, 'Admin validity extension from Client Profile');
-                              }}
-                              className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold text-[10px] self-end sm:self-auto cursor-pointer shadow-2xs"
-                              title="Extend validity by 30 days and reactivate if expired"
-                            >
-                              +30 Days Validity Extension
-                            </button>
-                          )}
+                        <div className="text-xs text-blue-700 mt-0.5">
+                          {clientHasPkg
+                            ? `Client has prior packages — only Upgrade or Downgrade is permitted with +${settings.vatRatePercent ?? 5}% VAT & checkout charges.`
+                            : `Requires Converted Lead before initial allotment with +${settings.vatRatePercent ?? 5}% VAT & checkout charges.`}
                         </div>
                       </div>
-                    ))}
-                </div>
-              )}
+                      {currentUser?.role === 'admin' && (
+                        <button
+                          type="button"
+                          onClick={() => openSwitchPlanModal(liveClient)}
+                          className="px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs rounded-xl shadow-md flex items-center justify-center space-x-1.5 transition-all hover:scale-102 cursor-pointer shrink-0"
+                        >
+                          <ArrowRightLeft className="w-4 h-4" />
+                          <span>{clientHasPkg ? 'Upgrade / Downgrade Plan' : 'Allot Initial Package'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {clientPackages.filter((p) => p.clientId === liveClient.id).length === 0 ? (
+                      <div className="p-6 text-center bg-slate-50 rounded-2xl border border-slate-200 text-slate-500 text-xs">
+                        No packages allotted to this client yet.
+                      </div>
+                    ) : (
+                      clientPackages
+                        .filter((p) => p.clientId === liveClient.id)
+                        .map((pkg) => {
+                          const linkedPay = payments.find(
+                            (pay) => pay.id === pkg.paymentReference || pay.packageId === pkg.id
+                          );
+                          return (
+                            <div key={pkg.id} className="bg-slate-50 p-4 rounded-xl border border-slate-200 text-xs space-y-3">
+                              <div className="flex justify-between items-start gap-2">
+                                <div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-extrabold text-slate-900 text-sm">{pkg.packageName}</span>
+                                    {pkg.allotmentType && (
+                                      <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                                        pkg.allotmentType === 'UPGRADE'
+                                          ? 'bg-emerald-100 text-emerald-800'
+                                          : pkg.allotmentType === 'DOWNGRADE'
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-blue-100 text-blue-800'
+                                      }`}>
+                                        {pkg.allotmentType}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-slate-500 text-[11px] mt-0.5">
+                                    Package ID: {pkg.id} • Total Payable: <strong className="text-slate-900">{formatAED(pkg.packagePriceAED)}</strong>
+                                    {pkg.paymentReference && <> • Ref: <span className="font-mono">{pkg.paymentReference}</span></>}
+                                  </div>
+                                </div>
+                                <span
+                                  className={`px-2.5 py-0.5 rounded-full font-bold text-[10px] shrink-0 ${
+                                    pkg.status === 'Active'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : pkg.status === 'Pending Payment'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : pkg.status === 'Expired'
+                                      ? 'bg-red-100 text-red-800'
+                                      : 'bg-slate-200 text-slate-700'
+                                  }`}
+                                >
+                                  {pkg.status}
+                                </span>
+                              </div>
+
+                              {(pkg.basePriceAED !== undefined || (pkg.checkoutChargesAED || 0) > 0 || pkg.vatAmountAED !== undefined) && (
+                                <div className="bg-white rounded-lg border border-slate-200 p-2.5 text-[11px] flex flex-wrap gap-x-4 gap-y-1 text-slate-600">
+                                  <span>Base: <strong className="text-slate-900">{formatAED(pkg.basePriceAED ?? pkg.packagePriceAED)}</strong></span>
+                                  {(pkg.discountAmountAED || 0) > 0 && (
+                                    <span className="text-emerald-700">Discount: <strong>-{formatAED(pkg.discountAmountAED || 0)}</strong></span>
+                                  )}
+                                  {(pkg.checkoutChargesAED || 0) > 0 && (
+                                    <span className="text-indigo-700">
+                                      {pkg.checkoutChargesLabel || 'Checkout Charges'}: <strong>+{formatAED(pkg.checkoutChargesAED || 0)}</strong>
+                                    </span>
+                                  )}
+                                  {pkg.vatAmountAED !== undefined && (
+                                    <span className="text-blue-700">
+                                      VAT ({pkg.vatRatePercent ?? 5}%): <strong>+{formatAED(pkg.vatAmountAED)}</strong>
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-center">
+                                <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-between items-center min-h-[52px]">
+                                  <div className="text-[10px] text-slate-500 font-extrabold uppercase">TOTAL</div>
+                                  <div className="font-black text-slate-900 mt-1">{pkg.totalSessions}</div>
+                                </div>
+                                <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-between items-center min-h-[52px]">
+                                  <div className="text-[10px] text-slate-500 font-extrabold uppercase">COMPLETED</div>
+                                  <div className="font-black text-blue-700 mt-1">{pkg.completedSessions}</div>
+                                </div>
+                                <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-between items-center min-h-[52px]">
+                                  <div className="text-[10px] text-slate-500 font-extrabold uppercase">REMAINING</div>
+                                  <div className="font-black text-emerald-700 mt-1">{pkg.remainingSessions}</div>
+                                </div>
+                                <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex flex-col justify-between items-center min-h-[52px]">
+                                  <div className="text-[10px] text-slate-500 font-extrabold uppercase">EXPIRED</div>
+                                  <div className="font-black text-red-600 mt-1">{pkg.expiredSessions}</div>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-slate-500 pt-2 border-t border-slate-200">
+                                <div>
+                                  <span>Start: {pkg.startDate}</span> • <span className="font-bold text-amber-800">Expiry Date: {pkg.expiryDate}</span>
+                                </div>
+                                {currentUser?.role === 'admin' && (
+                                  <div className="flex flex-wrap items-center gap-1.5 self-end sm:self-auto">
+                                    {pkg.status === 'Pending Payment' && linkedPay && linkedPay.status !== 'Paid' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => settlePendingPaymentByAdmin(linkedPay.id, 'Cash')}
+                                        className="px-3 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-[10px] cursor-pointer shadow-2xs"
+                                      >
+                                        Mark Paid (Cash) & Activate
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const baseDate = pkg.expiryDate < formatDubaiDate(new Date()) ? formatDubaiDate(new Date()) : pkg.expiryDate;
+                                        const newExpiry = calculateExpiryDate(baseDate, 30);
+                                        extendPackageExpiry(pkg.id, newExpiry, 'Admin validity extension from Client Profile');
+                                      }}
+                                      className="px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold text-[10px] cursor-pointer shadow-2xs"
+                                      title="Extend validity by 30 days and reactivate if expired"
+                                    >
+                                      +30 Days Validity Extension
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })
+                    )}
+
+                    {/* Package Allotment, Upgrade & Downgrade History Timeline */}
+                    <div className="bg-slate-50 rounded-2xl border border-slate-200 p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <h4 className="font-extrabold text-slate-900 text-xs flex items-center gap-1.5">
+                          <History className="w-4 h-4 text-blue-600" />
+                          <span>Allotment, Upgrade & Downgrade History ({clientHistory.length})</span>
+                        </h4>
+                      </div>
+
+                      {clientHistory.length === 0 ? (
+                        <div className="text-[11px] text-slate-400 italic">
+                          No package allotment or upgrade/downgrade history recorded yet.
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {clientHistory.map((h) => (
+                            <div key={h.id} className="bg-white rounded-xl border border-slate-200 p-3 text-[11px] space-y-1.5">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <div className="flex items-center gap-1.5">
+                                  <span className={`px-2 py-0.5 rounded-full font-black text-[9px] uppercase ${
+                                    h.changeType === 'UPGRADE'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : h.changeType === 'DOWNGRADE'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-blue-100 text-blue-800'
+                                  }`}>
+                                    {h.changeType.replace('_', ' ')}
+                                  </span>
+                                  <span className="font-bold text-slate-900">
+                                    {h.fromPackageName ? `${h.fromPackageName} → ` : ''}
+                                    {h.toPackageName}
+                                  </span>
+                                </div>
+                                <span className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                                  h.paymentStatus === 'Paid'
+                                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                    : 'bg-amber-50 text-amber-700 border border-amber-200'
+                                }`}>
+                                  {h.paymentStatus} • {formatAED(h.totalAmountAED)}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-slate-500 flex flex-wrap gap-x-3 gap-y-0.5">
+                                <span>Base: {formatAED(h.basePriceAED)}</span>
+                                {(h.discountAmountAED || 0) > 0 && <span>Disc: -{formatAED(h.discountAmountAED || 0)}</span>}
+                                {(h.checkoutChargesAED || 0) > 0 && (
+                                  <span>{h.checkoutChargesLabel || 'Charges'}: +{formatAED(h.checkoutChargesAED || 0)}</span>
+                                )}
+                                <span>VAT ({h.vatRatePercent}%): +{formatAED(h.vatAmountAED)}</span>
+                                <span>Credits: {h.allocatedCredits} sessions</span>
+                                <span>{formatDubaiDateTime(h.timestamp)}</span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {activeProfileTab === 'sessions' && (
                 <div className="space-y-2 text-xs">
@@ -1294,30 +1747,81 @@ export const ClientsModule: React.FC = () => {
               )}
 
               {activeProfileTab === 'payments' && (
-                <div className="space-y-2 text-xs">
+                <div className="space-y-2.5 text-xs">
                   {payments
                     .filter((p) => p.clientId === selectedClient.id)
                     .map((p) => (
-                      <div key={p.id} className="p-3 bg-slate-50 rounded-xl border border-slate-200 flex justify-between items-center">
-                        <div>
-                          <div className="font-bold text-slate-900">{p.packageName}</div>
-                          <div className="text-slate-500 text-[11px]">
-                            {formatReadableDate(p.paymentDate) || p.paymentDate}
-                            {(() => {
-                              const t = formatDubaiTime((p as any).paidAt || (p as any).failedAt || p.createdAt);
-                              return t ? ` at ${t}` : '';
-                            })()}
-                            {' '}• Method: {p.paymentMethod} • Ref: {p.transactionReference}
+                      <div key={p.id} className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                        <div className="flex justify-between items-start gap-2">
+                          <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-bold text-slate-900">{p.packageName}</span>
+                              {p.allotmentType && (
+                                <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase ${
+                                  p.allotmentType === 'UPGRADE'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : p.allotmentType === 'DOWNGRADE'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-blue-100 text-blue-800'
+                                }`}>
+                                  {p.allotmentType}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-slate-500 text-[11px] mt-0.5">
+                              {formatReadableDate(p.paymentDate) || p.paymentDate}
+                              {(() => {
+                                const t = formatDubaiTime((p as any).paidAt || (p as any).failedAt || p.createdAt);
+                                return t ? ` at ${t}` : '';
+                              })()}
+                              {' '}• Method: {p.paymentMethod} • Ref: {p.transactionReference}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            {currentUser?.role === 'admin' ? (
+                              <div className="font-black text-slate-900">
+                                {formatAED(p.status === 'Paid' ? p.amountPaidAED : p.amountAED)}
+                              </div>
+                            ) : (
+                              <div className="font-bold text-slate-400 font-mono text-[11px]">[Amount Confidential]</div>
+                            )}
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded border inline-block mt-0.5 ${
+                                p.status === 'Paid'
+                                  ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                                  : p.status === 'Failed'
+                                  ? 'text-red-700 bg-red-50 border-red-200'
+                                  : 'text-amber-700 bg-amber-50 border-amber-200'
+                              }`}
+                            >
+                              {p.status}
+                            </span>
                           </div>
                         </div>
-                        <div className="text-right">
-                          {currentUser?.role === 'admin' ? (
-                            <div className="font-black text-slate-900">{formatAED(p.amountPaidAED)}</div>
-                          ) : (
-                            <div className="font-bold text-slate-400 font-mono text-[11px]">[Amount Confidential]</div>
-                          )}
-                          <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 inline-block mt-0.5">{p.status}</span>
-                        </div>
+
+                        {currentUser?.role === 'admin' && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 text-[10px] text-slate-600">
+                            <div className="flex flex-wrap gap-x-3 gap-y-0.5">
+                              <span>Base: {formatAED(p.baseAmountAED ?? p.amountAED)}</span>
+                              {(p.discountAmountAED || 0) > 0 && <span className="text-emerald-700">Disc: -{formatAED(p.discountAmountAED || 0)}</span>}
+                              {(p.checkoutChargesAED || 0) > 0 && (
+                                <span className="text-indigo-700">{p.checkoutChargesLabel || 'Checkout Charges'}: +{formatAED(p.checkoutChargesAED || 0)}</span>
+                              )}
+                              {p.vatAmountAED !== undefined && (
+                                <span className="text-blue-700">VAT ({p.vatRatePercent ?? 5}%): +{formatAED(p.vatAmountAED)}</span>
+                              )}
+                            </div>
+                            {p.status === 'Pending' && (
+                              <button
+                                type="button"
+                                onClick={() => settlePendingPaymentByAdmin(p.id, 'Cash')}
+                                className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-[10px] cursor-pointer"
+                              >
+                                Mark Paid (Cash) & Activate
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
                 </div>
@@ -1806,120 +2310,252 @@ export const ClientsModule: React.FC = () => {
         />
       )}
 
-      {/* Switch / Change Client Plan Modal */}
-      {isSwitchModalOpen && switchTargetClient && (
-        <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl shadow-2xl max-w-lg w-full overflow-hidden border border-slate-200">
-            <div className="bg-gradient-to-r from-blue-900 to-indigo-950 p-6 text-white flex justify-between items-start">
-              <div>
-                <span className="text-[10px] font-black uppercase text-blue-300 tracking-wider">
-                  Admin Authority • Plan Switcher
-                </span>
-                <h3 className="font-black text-white text-lg mt-0.5">
-                  Switch Plan for {switchTargetClient.fullName}
-                </h3>
-                <p className="text-xs text-blue-200 font-mono mt-0.5">
-                  Client ID: {switchTargetClient.id} • {switchTargetClient.communityName}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsSwitchModalOpen(false)}
-                className="text-white/60 hover:text-white p-1 rounded-lg"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+      {/* Package Allotment (Converted Lead Only) OR Upgrade / Downgrade Plan Modal */}
+      {isSwitchModalOpen && switchTargetClient && (() => {
+        const liveTarget = clients.find((c) => c.id === switchTargetClient.id) || switchTargetClient;
+        const clientHasPkg = hasPriorPackage(liveTarget.id);
+        const leadVerified = isLeadConverted(liveTarget);
+        const currentPkg =
+          clientPackages.find((p) => p.clientId === liveTarget.id && p.status === 'Active') ||
+          clientPackages.find((p) => p.clientId === liveTarget.id);
+        const targetDef = packageDefinitions.find((p) => p.id === switchPackageDefId);
+        const prevDef = packageDefinitions.find((p) => p.id === currentPkg?.packageDefinitionId);
+        const prevBase = currentPkg?.basePriceAED ?? prevDef?.priceAED ?? 0;
 
-            <form onSubmit={handleConfirmSwitchPlan} className="p-6 space-y-4 text-xs">
-              {switchFeedback && (
-                <div className={`p-3.5 rounded-xl border text-xs font-bold flex items-center space-x-2 ${
-                  switchFeedback.toLowerCase().includes('success') || switchFeedback.toLowerCase().includes('switched')
-                    ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                    : 'bg-red-50 border-red-300 text-red-800'
-                }`}>
-                  <CheckCircle className="w-4 h-4 shrink-0" />
-                  <span>{switchFeedback}</span>
+        const chargesNum = Math.max(0, Number(switchCheckoutChargesAED) || 0);
+        const vatNum = Math.max(0, Number(switchVatRatePercent) || 0);
+        const promoClean = switchPromoCode.trim().toUpperCase();
+        const promoCheck =
+          promoClean && targetDef
+            ? validatePromoCode(promoClean, targetDef.priceAED, targetDef.id)
+            : null;
+        const discountAmt = promoCheck?.isValid ? promoCheck.discountAmountAED : 0;
+        const breakdown = targetDef
+          ? calculatePackageCheckoutBreakdown({
+              basePriceAED: targetDef.priceAED,
+              discountAmountAED: discountAmt,
+              checkoutChargesAED: chargesNum,
+              vatRatePercent: vatNum,
+            })
+          : null;
+
+        const autoChangeType =
+          clientHasPkg && targetDef
+            ? targetDef.priceAED > prevBase || (targetDef.priceAED === prevBase && targetDef.sessionCount >= (prevDef?.sessionCount ?? 0))
+              ? 'UPGRADE'
+              : 'DOWNGRADE'
+            : null;
+
+        const carried = clientHasPkg && switchCarryOver && currentPkg?.status === 'Active' ? currentPkg.remainingSessions : 0;
+        const totalNewCredits = (targetDef?.sessionCount || 0) + carried;
+
+        return (
+          <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl shadow-2xl max-w-lg w-full overflow-hidden border border-slate-200 max-h-[92vh] flex flex-col">
+              <div className="bg-gradient-to-r from-blue-900 to-indigo-950 p-5 text-white flex justify-between items-start shrink-0">
+                <div>
+                  <span className="text-[10px] font-black uppercase text-blue-300 tracking-wider">
+                    {clientHasPkg ? 'Upgrade or Downgrade Only' : 'Initial Package Allotment (Lead Gate)'}
+                  </span>
+                  <h3 className="font-black text-white text-lg mt-0.5">
+                    {clientHasPkg ? `Upgrade / Downgrade Plan` : `Allot Initial Package`} — {liveTarget.fullName}
+                  </h3>
+                  <p className="text-xs text-blue-200 font-mono mt-0.5">
+                    Client ID: {liveTarget.id} • {liveTarget.communityName}
+                  </p>
                 </div>
-              )}
+                <button
+                  type="button"
+                  onClick={() => setIsSwitchModalOpen(false)}
+                  className="text-white/60 hover:text-white p-1 rounded-lg cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
 
-              {/* Current Active Plan Status */}
-              {(() => {
-                const currentPkg = clientPackages.find((p) => p.clientId === switchTargetClient.id && p.status === 'Active');
-                return (
-                  <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5">
-                    <span className="text-[10px] font-extrabold uppercase text-slate-500 tracking-wider block mb-1">
-                      Current Active Plan
+              <form onSubmit={handleConfirmSwitchPlan} className="p-5 sm:p-6 space-y-4 text-xs overflow-y-auto">
+                {switchFeedback && (
+                  <div className={`p-3.5 rounded-xl border text-xs font-bold flex items-center space-x-2 ${
+                    switchFeedback.success
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                      : 'bg-red-50 border-red-300 text-red-800'
+                  }`}>
+                    <CheckCircle className="w-4 h-4 shrink-0" />
+                    <span>{switchFeedback.message}</span>
+                  </div>
+                )}
+
+                {!clientHasPkg && !leadVerified && (
+                  <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 space-y-2">
+                    <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span>Converted Lead Link Required for Initial Allotment</span>
+                    </div>
+                    <p className="text-[11px] text-amber-800">
+                      Initial package allotment is permitted only after a lead is converted into a client. Link this client to a converted lead record below to proceed.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const linkRes = linkClientAsConvertedLead(liveTarget.id);
+                        setSwitchFeedback({ success: linkRes.success, message: linkRes.message });
+                      }}
+                      className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Link as Converted Lead Now</span>
+                    </button>
+                  </div>
+                )}
+
+                {/* Current Plan Status */}
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[10px] font-extrabold uppercase text-slate-500 tracking-wider">
+                      {clientHasPkg ? 'Current / Latest Package' : 'Initial Allotment Status'}
                     </span>
-                    {currentPkg ? (
-                      <div className="flex justify-between items-center">
-                        <div>
-                          <div className="font-extrabold text-slate-900 text-sm">{currentPkg.packageName}</div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">
-                            Remaining Sessions: <strong className="text-emerald-700">{currentPkg.remainingSessions}</strong> / {currentPkg.totalSessions} • Expires {currentPkg.expiryDate}
-                          </div>
-                        </div>
-                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                          Active
-                        </span>
-                      </div>
-                    ) : (
-                      <div className="text-slate-500 italic text-[11px]">No active training package on account.</div>
+                    {autoChangeType && (
+                      <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase inline-flex items-center gap-1 ${
+                        autoChangeType === 'UPGRADE' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                      }`}>
+                        {autoChangeType === 'UPGRADE' ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
+                        <span>Detected: {autoChangeType}</span>
+                      </span>
                     )}
                   </div>
-                );
-              })()}
+                  {currentPkg ? (
+                    <div className="flex justify-between items-center">
+                      <div>
+                        <div className="font-extrabold text-slate-900 text-sm">{currentPkg.packageName}</div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          Remaining: <strong className="text-emerald-700">{currentPkg.remainingSessions}</strong> / {currentPkg.totalSessions} • Base {formatAED(prevBase)}
+                        </div>
+                      </div>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        currentPkg.status === 'Active'
+                          ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                      }`}>
+                        {currentPkg.status}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="text-slate-600 text-[11px]">
+                      {leadVerified ? 'Lead verified — ready for initial package allotment.' : 'Pending converted lead verification.'}
+                    </div>
+                  )}
+                </div>
 
-              {/* Select New Target Plan */}
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1.5">
-                  1. Select New Target Package Offering
-                </label>
-                <select
-                  value={switchPackageDefId}
-                  onChange={(e) => setSwitchPackageDefId(e.target.value)}
-                  className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-900 focus:ring-2 focus:ring-blue-600 outline-none"
-                  required
-                >
-                  {packageDefinitions.map((def) => (
-                    <option key={def.id} value={def.id}>
-                      {def.name} — {def.sessionCount} Sessions @ AED {def.priceAED} base (+5% VAT) ({def.validityDays || 30} Days)
-                    </option>
-                  ))}
-                </select>
-              </div>
+                {/* Select Target Plan */}
+                <div>
+                  <label className="block font-bold text-slate-700 uppercase mb-1.5">
+                    1. Select {clientHasPkg ? 'Upgrade / Downgrade Package' : 'Initial Package Offering'}
+                  </label>
+                  <select
+                    value={switchPackageDefId}
+                    onChange={(e) => setSwitchPackageDefId(e.target.value)}
+                    className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-900 focus:ring-2 focus:ring-blue-600 outline-none"
+                    required
+                  >
+                    {packageDefinitions.map((def) => (
+                      <option key={def.id} value={def.id}>
+                        {def.name} — {def.sessionCount} Sessions @ Base {formatAED(def.priceAED)} ({def.validityDays || 30} Days)
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-              {/* VAT & Price Calculation Breakdown */}
-              {(() => {
-                const targetDef = packageDefinitions.find((p) => p.id === switchPackageDefId);
-                if (!targetDef) return null;
-                const base = targetDef.priceAED;
-                const vat = Math.round(base * 0.05 * 100) / 100;
-                const total = base + vat;
-                const currentPkg = clientPackages.find((p) => p.clientId === switchTargetClient.id && p.status === 'Active');
-                const carried = (switchCarryOver && currentPkg) ? currentPkg.remainingSessions : 0;
-                const totalNewCredits = targetDef.sessionCount + carried;
+                {/* Checkout Charges, VAT Rate & Promo Code */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">
+                      Checkout Charges (AED, excl. package)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={switchCheckoutChargesAED}
+                      onChange={(e) => setSwitchCheckoutChargesAED(e.target.value)}
+                      className="w-full p-2 border border-slate-300 rounded-xl font-bold bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">
+                      VAT Rate (%)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      value={switchVatRatePercent}
+                      onChange={(e) => setSwitchVatRatePercent(e.target.value)}
+                      className="w-full p-2 border border-slate-300 rounded-xl font-bold bg-white"
+                    />
+                  </div>
+                </div>
 
-                return (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">
+                      Checkout Charge Label
+                    </label>
+                    <input
+                      type="text"
+                      value={switchCheckoutChargesLabel}
+                      onChange={(e) => setSwitchCheckoutChargesLabel(e.target.value)}
+                      placeholder="Registration / Admin Charge"
+                      className="w-full p-2 border border-slate-300 rounded-xl bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">
+                      Promo Code (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={switchPromoCode}
+                      onChange={(e) => setSwitchPromoCode(e.target.value.toUpperCase())}
+                      placeholder="e.g. WELCOME10"
+                      className="w-full p-2 border border-slate-300 rounded-xl bg-white font-mono uppercase"
+                    />
+                  </div>
+                </div>
+
+                {/* Breakdown Preview */}
+                {targetDef && breakdown && (
                   <div className="space-y-3">
-                    <div className="bg-blue-50/70 border border-blue-200 rounded-2xl p-4 space-y-2">
+                    <div className="bg-blue-50/70 border border-blue-200 rounded-2xl p-4 space-y-1.5">
                       <div className="font-extrabold text-blue-950 uppercase tracking-wider text-[11px] pb-1 border-b border-blue-200/80 flex justify-between items-center">
-                        <span>Price & 5% UAE VAT Breakdown</span>
+                        <span>Itemized Checkout Breakdown</span>
                         <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded text-[10px] border border-emerald-200">
-                          VAT Auto-Calculated
+                          Fees Separate From Base
                         </span>
                       </div>
                       <div className="flex justify-between items-center text-slate-600">
-                        <span>Base Plan Price:</span>
-                        <span className="font-bold text-slate-900">{formatAED(base)}</span>
+                        <span>Package Base Price:</span>
+                        <span className="font-bold text-slate-900">{formatAED(breakdown.basePriceAED)}</span>
                       </div>
+                      {breakdown.discountAmountAED > 0 && (
+                        <div className="flex justify-between items-center text-emerald-700 font-semibold">
+                          <span>Promo Discount ({promoClean}):</span>
+                          <span>-{formatAED(breakdown.discountAmountAED)}</span>
+                        </div>
+                      )}
+                      {breakdown.checkoutChargesAED > 0 && (
+                        <div className="flex justify-between items-center text-indigo-800 font-semibold">
+                          <span>+ {switchCheckoutChargesLabel || 'Checkout Charges'}:</span>
+                          <span>+{formatAED(breakdown.checkoutChargesAED)}</span>
+                        </div>
+                      )}
                       <div className="flex justify-between items-center text-blue-800 font-semibold">
-                        <span>+ 5% UAE VAT:</span>
-                        <span>+{formatAED(vat)}</span>
+                        <span>+ VAT ({breakdown.vatRatePercent}%):</span>
+                        <span>+{formatAED(breakdown.vatAmountAED)}</span>
                       </div>
                       <div className="flex justify-between items-center text-sm font-black pt-1.5 border-t border-blue-200 text-slate-900">
-                        <span>Total Invoice Amount (incl. VAT):</span>
-                        <span className="text-blue-900 text-base">{formatAED(total)}</span>
+                        <span>Total Payable at Checkout:</span>
+                        <span className="text-blue-900 text-base">{formatAED(breakdown.totalAmountAED)}</span>
                       </div>
                     </div>
 
@@ -1932,7 +2568,7 @@ export const ClientsModule: React.FC = () => {
                         <span>New Plan Credits:</span>
                         <span className="font-bold">{targetDef.sessionCount} Sessions</span>
                       </div>
-                      {currentPkg && currentPkg.remainingSessions > 0 && (
+                      {clientHasPkg && currentPkg?.status === 'Active' && currentPkg.remainingSessions > 0 && (
                         <label className="flex items-center space-x-2 cursor-pointer pt-1 border-t border-emerald-200">
                           <input
                             type="checkbox"
@@ -1951,107 +2587,259 @@ export const ClientsModule: React.FC = () => {
                       </div>
                     </div>
                   </div>
-                );
-              })()}
+                )}
 
-              {/* Payment & Activation Mode */}
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1.5">
-                  2. Payment & Activation Mode
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <label
-                    onClick={() => setSwitchActivationMode('PAID')}
-                    className={`p-3 rounded-xl border cursor-pointer flex flex-col justify-between ${
-                      switchActivationMode === 'PAID'
-                        ? 'bg-blue-50 border-blue-300 text-blue-900'
-                        : 'bg-slate-50 border-slate-200 text-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center space-x-2">
-                      <input
-                        type="radio"
-                        name="switchActivationMode"
-                        checked={switchActivationMode === 'PAID'}
-                        onChange={() => setSwitchActivationMode('PAID')}
-                        className="text-blue-600"
-                      />
-                      <span className="font-bold text-xs">Direct Payment</span>
-                    </div>
-                    <span className="text-[10px] text-slate-500 mt-1">
-                      Mark as Paid & immediately activate sessions
-                    </span>
+                {/* Payment & Activation Mode */}
+                <div>
+                  <label className="block font-bold text-slate-700 uppercase mb-1.5">
+                    2. Payment & Activation Mode
                   </label>
-
-                  <label
-                    onClick={() => setSwitchActivationMode('DUE')}
-                    className={`p-3 rounded-xl border cursor-pointer flex flex-col justify-between ${
-                      switchActivationMode === 'DUE'
-                        ? 'bg-amber-50 border-amber-300 text-amber-900'
-                        : 'bg-slate-50 border-slate-200 text-slate-700'
-                    }`}
-                  >
-                    <div className="flex items-center space-x-2">
-                      <input
-                        type="radio"
-                        name="switchActivationMode"
-                        checked={switchActivationMode === 'DUE'}
-                        onChange={() => setSwitchActivationMode('DUE')}
-                        className="text-amber-600"
-                      />
-                      <span className="font-bold text-xs">Invoice (Pending)</span>
-                    </div>
-                    <span className="text-[10px] text-slate-500 mt-1">
-                      Client pays via card in Client Portal
-                    </span>
-                  </label>
-                </div>
-              </div>
-
-              {switchActivationMode === 'PAID' && (
-                <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-1.5">
-                  <label className="block font-bold text-slate-700 uppercase text-[10px]">
-                    Payment Method Received
-                  </label>
-                  <div className="flex space-x-3">
-                    {(['Card', 'Cash', 'Bank Transfer'] as const).map((method) => (
-                      <label key={method} className="flex items-center space-x-1.5 cursor-pointer font-semibold text-slate-700">
+                  <div className="grid grid-cols-2 gap-2">
+                    <label
+                      onClick={() => setSwitchActivationMode('PAID')}
+                      className={`p-3 rounded-xl border cursor-pointer flex flex-col justify-between ${
+                        switchActivationMode === 'PAID'
+                          ? 'bg-blue-50 border-blue-300 text-blue-900'
+                          : 'bg-slate-50 border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center space-x-2">
                         <input
                           type="radio"
-                          name="switchPaymentMethod"
-                          value={method}
-                          checked={switchPaymentMethod === method}
-                          onChange={() => setSwitchPaymentMethod(method)}
-                          className="text-blue-600 focus:ring-blue-500"
+                          name="switchActivationMode"
+                          checked={switchActivationMode === 'PAID'}
+                          onChange={() => setSwitchActivationMode('PAID')}
+                          className="text-blue-600"
                         />
-                        <span>{method}</span>
-                      </label>
-                    ))}
+                        <span className="font-bold text-xs">Direct Payment</span>
+                      </div>
+                      <span className="text-[10px] text-slate-500 mt-1">
+                        Mark as Paid & immediately activate sessions
+                      </span>
+                    </label>
+
+                    <label
+                      onClick={() => setSwitchActivationMode('DUE')}
+                      className={`p-3 rounded-xl border cursor-pointer flex flex-col justify-between ${
+                        switchActivationMode === 'DUE'
+                          ? 'bg-amber-50 border-amber-300 text-amber-900'
+                          : 'bg-slate-50 border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center space-x-2">
+                        <input
+                          type="radio"
+                          name="switchActivationMode"
+                          checked={switchActivationMode === 'DUE'}
+                          onChange={() => setSwitchActivationMode('DUE')}
+                          className="text-amber-600"
+                        />
+                        <span className="font-bold text-xs">Invoice (Pending)</span>
+                      </div>
+                      <span className="text-[10px] text-slate-500 mt-1">
+                        Client pays online or Admin collects later
+                      </span>
+                    </label>
                   </div>
                 </div>
-              )}
 
-              {/* Modal Footer Actions */}
-              <div className="pt-3 flex justify-end space-x-2 border-t border-slate-100">
+                {switchActivationMode === 'PAID' && (
+                  <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-1.5">
+                    <label className="block font-bold text-slate-700 uppercase text-[10px]">
+                      Payment Method Received
+                    </label>
+                    <div className="flex space-x-3">
+                      {(['Card', 'Cash', 'Bank Transfer'] as const).map((method) => (
+                        <label key={method} className="flex items-center space-x-1.5 cursor-pointer font-semibold text-slate-700">
+                          <input
+                            type="radio"
+                            name="switchPaymentMethod"
+                            value={method}
+                            checked={switchPaymentMethod === method}
+                            onChange={() => setSwitchPaymentMethod(method)}
+                            className="text-blue-600 focus:ring-blue-500"
+                          />
+                          <span>{method}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">
+                    Audit / Reason Note (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={switchNotes}
+                    onChange={(e) => setSwitchNotes(e.target.value)}
+                    placeholder="Reason for allotment or upgrade/downgrade..."
+                    className="w-full p-2 border border-slate-300 rounded-xl bg-white"
+                  />
+                </div>
+
+                <div className="pt-3 flex justify-end space-x-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setIsSwitchModalOpen(false)}
+                    className="px-4 py-2 border border-slate-300 rounded-xl text-slate-700 font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!clientHasPkg && !leadVerified}
+                    className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-xl font-bold shadow-md cursor-pointer flex items-center space-x-1.5"
+                  >
+                    <ArrowRightLeft className="w-4 h-4" />
+                    <span>
+                      {clientHasPkg
+                        ? `Confirm ${autoChangeType || 'Upgrade/Downgrade'}`
+                        : 'Confirm Initial Allotment'}
+                    </span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Delete Client & All Data Confirmation Modal (Admin Only) */}
+      {deleteTargetClient && currentUser?.role === 'admin' && (() => {
+        const summary = getClientDeletionSummary(deleteTargetClient);
+        return (
+          <div className="fixed inset-0 z-[60] overflow-y-auto bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl shadow-2xl max-w-lg w-full overflow-hidden border border-red-200 animate-in fade-in zoom-in-95 duration-200">
+              <div className="bg-red-700 text-white p-5 flex items-center justify-between">
+                <div className="flex items-center space-x-3">
+                  <div className="w-10 h-10 rounded-2xl bg-red-600/80 border border-red-400/50 flex items-center justify-center shrink-0">
+                    <Trash2 className="w-5 h-5 text-white" />
+                  </div>
+                  <div>
+                    <h3 className="font-black text-base">Delete Client & All Associated Data</h3>
+                    <p className="text-[11px] text-red-100">Permanent, irreversible database erasure</p>
+                  </div>
+                </div>
                 <button
                   type="button"
-                  onClick={() => setIsSwitchModalOpen(false)}
-                  className="px-4 py-2 border border-slate-300 rounded-xl text-slate-700 font-semibold cursor-pointer"
+                  disabled={isDeletingClient}
+                  onClick={() => setDeleteTargetClient(null)}
+                  className="text-red-100 hover:text-white p-1.5 rounded-xl hover:bg-red-800 transition-colors disabled:opacity-50"
                 >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold shadow-md cursor-pointer flex items-center space-x-1.5"
-                >
-                  <ArrowRightLeft className="w-4 h-4" />
-                  <span>Confirm Plan Switch</span>
+                  <X className="w-5 h-5" />
                 </button>
               </div>
-            </form>
+
+              <div className="p-6 space-y-4 text-xs">
+                <div className="flex items-center space-x-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
+                  <img
+                    src={
+                      deleteTargetClient.profilePhoto ||
+                      'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80'
+                    }
+                    alt={deleteTargetClient.fullName}
+                    className="w-11 h-11 rounded-2xl object-cover border border-slate-200 shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <div className="font-black text-slate-900 text-sm truncate">{deleteTargetClient.fullName}</div>
+                    <div className="text-[11px] text-slate-500 font-mono truncate">
+                      {deleteTargetClient.id} • {deleteTargetClient.email}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-red-50 border border-red-200 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-start space-x-2 text-red-900 font-bold">
+                    <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                    <span>
+                      The following records linked to this client will be permanently deleted from the system:
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <div className="bg-white/90 px-3 py-2 rounded-xl border border-red-100 flex justify-between">
+                      <span className="text-slate-600">Packages</span>
+                      <strong className="text-red-700">{summary.packagesCount}</strong>
+                    </div>
+                    <div className="bg-white/90 px-3 py-2 rounded-xl border border-red-100 flex justify-between">
+                      <span className="text-slate-600">Sessions / Bookings</span>
+                      <strong className="text-red-700">{summary.bookingsCount}</strong>
+                    </div>
+                    <div className="bg-white/90 px-3 py-2 rounded-xl border border-red-100 flex justify-between">
+                      <span className="text-slate-600">Payments & Receipts</span>
+                      <strong className="text-red-700">{summary.paymentsCount}</strong>
+                    </div>
+                    <div className="bg-white/90 px-3 py-2 rounded-xl border border-red-100 flex justify-between">
+                      <span className="text-slate-600">Subscriptions</span>
+                      <strong className="text-red-700">{summary.subscriptionsCount}</strong>
+                    </div>
+                    <div className="bg-white/90 px-3 py-2 rounded-xl border border-red-100 flex justify-between">
+                      <span className="text-slate-600">Saved Cards</span>
+                      <strong className="text-red-700">{summary.savedCardsCount}</strong>
+                    </div>
+                    <div className="bg-white/90 px-3 py-2 rounded-xl border border-red-100 flex justify-between">
+                      <span className="text-slate-600">Credit Ledger Txns</span>
+                      <strong className="text-red-700">{summary.transactionsCount}</strong>
+                    </div>
+                    <div className="bg-white/90 px-3 py-2 rounded-xl border border-red-100 flex justify-between">
+                      <span className="text-slate-600">Notifications</span>
+                      <strong className="text-red-700">{summary.notificationsCount}</strong>
+                    </div>
+                    <div className="bg-white/90 px-3 py-2 rounded-xl border border-red-100 flex justify-between">
+                      <span className="text-slate-600">Health / Metrics / Login</span>
+                      <strong className="text-red-700">
+                        {summary.healthItemsCount + summary.userAccountsCount}
+                      </strong>
+                    </div>
+                  </div>
+                </div>
+
+                {deleteError && (
+                  <div className="bg-red-100 border border-red-300 text-red-900 px-3.5 py-2.5 rounded-xl font-semibold">
+                    {deleteError}
+                  </div>
+                )}
+
+                <label className="flex items-start space-x-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={deleteConfirmChecked}
+                    disabled={isDeletingClient}
+                    onChange={(e) => setDeleteConfirmChecked(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-red-600 focus:ring-red-500"
+                  />
+                  <span className="text-slate-700 font-semibold leading-snug">
+                    I understand this action cannot be undone and will permanently delete{' '}
+                    <strong className="text-slate-900">{deleteTargetClient.fullName}</strong> along with all associated records.
+                  </span>
+                </label>
+
+                <div className="pt-2 flex justify-end space-x-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    disabled={isDeletingClient}
+                    onClick={() => setDeleteTargetClient(null)}
+                    className="px-4 py-2.5 border border-slate-300 rounded-xl text-slate-700 font-semibold hover:bg-slate-50 transition-colors disabled:opacity-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!deleteConfirmChecked || isDeletingClient}
+                    onClick={handleConfirmDeleteClient}
+                    className="px-5 py-2.5 bg-red-600 hover:bg-red-700 disabled:bg-red-300 disabled:cursor-not-allowed text-white rounded-xl font-bold shadow-md flex items-center space-x-1.5 transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>{isDeletingClient ? 'Deleting Client & Data...' : 'Permanently Delete Client & Data'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

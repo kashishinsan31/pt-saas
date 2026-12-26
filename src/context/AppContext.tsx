@@ -21,14 +21,22 @@ import {
   PromoCode,
   BodyMetricEntry,
   SessionExerciseEntry,
+  Lead,
+  WhatsAppMessageLog,
+  WhatsAppMessageCategory,
+  PackageChangeHistory,
+  PackageAllotmentType,
 } from '../types';
 import { processStripeApiCharge, syncStripeChargesDirectly } from '../services/stripeApi';
+import { sendWhatsAppViaApi } from '../services/whatsappApi';
 import {
   subscribeCollection,
   subscribeDocument,
   setDocument,
   updateDocument,
   deleteDocument,
+  findDocIdsByField,
+  deleteDocumentsBatch,
   seedCollectionIfEmpty,
   seedSettingsIfEmpty,
   fetchCollectionFromServer,
@@ -50,6 +58,9 @@ import {
   initialSettings,
   initialSlides,
   initialPromoCodes,
+  initialLeads,
+  initialWhatsAppLogs,
+  initialPackageChangeHistory,
 } from './initialData';
 import {
   formatDubaiDate,
@@ -60,6 +71,9 @@ import {
   getDaysRemaining,
   calculateAge,
   canMarkSessionCompleted,
+  getCurrentDubaiYMD,
+  getCurrentDubaiMonthInfo,
+  calculatePackageCheckoutBreakdown,
 } from '../utils/dubaiTime';
 
 interface TestResult {
@@ -107,11 +121,13 @@ interface AppContextType {
   addClient: (clientData: Omit<Client, 'id' | 'age' | 'status' | 'createdAt'>) => Client;
   updateClient: (id: string, updates: Partial<Client>) => void;
   deactivateClient: (id: string) => void;
+  deleteClientWithData: (clientId: string) => Promise<{ success: boolean; message: string; deletedRecordsCount?: number }>;
   addTrainer: (trainerData: Omit<Trainer, 'id' | 'status' | 'createdAt'>) => Trainer;
   updateTrainer: (id: string, updates: Partial<Trainer>) => void;
   savePackageDefinition: (pkg: PackageDefinition) => void;
 
-  // Purchase, Allocation & Plan Switching
+  // Purchase, Allocation, Settlement & Upgrade/Downgrade
+  packageChangeHistory: PackageChangeHistory[];
   purchasePackage: (
     clientId: string,
     packageDefId: string,
@@ -120,7 +136,20 @@ interface AppContextType {
     cardDetails?: { brand: string; last4: string },
     recurringConsent?: boolean,
     customStripeChargeId?: string,
-    discountInfo?: { discountCode?: string; discountAmountAED?: number; baseAmountAED?: number; vatAmountAED?: number; totalAmountAED?: number },
+    discountInfo?: {
+      discountCode?: string;
+      discountAmountAED?: number;
+      checkoutChargesAED?: number;
+      checkoutChargesLabel?: string;
+      vatRatePercent?: number;
+      baseAmountAED?: number;
+      vatAmountAED?: number;
+      totalAmountAED?: number;
+      allotmentType?: PackageAllotmentType;
+      sourceLeadId?: string;
+      isRenewal?: boolean;
+      notes?: string;
+    },
     customPriceAED?: number,
     customValidityDays?: number,
     customPackageName?: string,
@@ -136,28 +165,83 @@ interface AppContextType {
       customValidityDays?: number;
       customSessionCount?: number;
       customName?: string;
+      sourceLeadId?: string;
+      notes?: string;
       discountInfo?: {
         discountCode?: string;
         discountAmountAED?: number;
+        checkoutChargesAED?: number;
+        checkoutChargesLabel?: string;
+        vatRatePercent?: number;
         vatAmountAED?: number;
         totalAmountAED?: number;
       };
     }
   ) => { success: boolean; message: string; packageId?: string };
 
-  switchClientPackage: (
+  upgradeOrDowngradePackage: (
     clientId: string,
     newPackageDefId: string,
     options?: {
+      changeType?: 'UPGRADE' | 'DOWNGRADE';
       activationMode: 'PAID' | 'DUE';
       paymentMethod?: 'Card' | 'Cash' | 'Bank Transfer' | 'Stripe';
+      cardDetails?: { brand: string; last4: string };
+      isRecurring?: boolean;
+      recurringConsent?: boolean;
+      customStripeChargeId?: string;
+      stripeCustomerId?: string;
       carryOverCredits?: boolean;
       customPriceAED?: number;
       customValidityDays?: number;
       customSessionCount?: number;
+      promoCode?: string;
+      discountAmountAED?: number;
+      checkoutChargesAED?: number;
+      checkoutChargesLabel?: string;
+      vatRatePercent?: number;
       notes?: string;
     }
-  ) => { success: boolean; message: string; packageId?: string };
+  ) => { success: boolean; message: string; packageId?: string; changeType?: 'UPGRADE' | 'DOWNGRADE' };
+
+  switchClientPackage: (
+    clientId: string,
+    newPackageDefId: string,
+    options?: {
+      changeType?: 'UPGRADE' | 'DOWNGRADE';
+      activationMode: 'PAID' | 'DUE';
+      paymentMethod?: 'Card' | 'Cash' | 'Bank Transfer' | 'Stripe';
+      cardDetails?: { brand: string; last4: string };
+      isRecurring?: boolean;
+      recurringConsent?: boolean;
+      customStripeChargeId?: string;
+      stripeCustomerId?: string;
+      carryOverCredits?: boolean;
+      customPriceAED?: number;
+      customValidityDays?: number;
+      customSessionCount?: number;
+      promoCode?: string;
+      discountAmountAED?: number;
+      checkoutChargesAED?: number;
+      checkoutChargesLabel?: string;
+      vatRatePercent?: number;
+      notes?: string;
+    }
+  ) => { success: boolean; message: string; packageId?: string; changeType?: 'UPGRADE' | 'DOWNGRADE' };
+
+  settlePendingPaymentByAdmin: (
+    paymentId: string,
+    paymentMethod: 'Card' | 'Cash' | 'Bank Transfer' | 'Stripe',
+    options?: {
+      transactionReference?: string;
+      checkoutChargesAED?: number;
+      checkoutChargesLabel?: string;
+      vatRatePercent?: number;
+      notes?: string;
+    }
+  ) => { success: boolean; message: string };
+
+  linkClientAsConvertedLead: (clientId: string) => { success: boolean; message: string; lead?: Lead };
 
   logClientBodyMetric: (
     clientId: string,
@@ -170,7 +254,17 @@ interface AppContextType {
     customStripeChargeId?: string,
     stripeCustomerId?: string,
     stripeToken?: string,
-    saveCard?: boolean
+    saveCard?: boolean,
+    billingOverrides?: {
+      discountCode?: string;
+      discountAmountAED?: number;
+      checkoutChargesAED?: number;
+      checkoutChargesLabel?: string;
+      vatRatePercent?: number;
+      subtotalAED?: number;
+      vatAmountAED?: number;
+      totalAmountAED?: number;
+    }
   ) => { success: boolean; message: string };
 
   // Booking & Session Management
@@ -243,6 +337,66 @@ interface AppContextType {
   };
   incrementPromoCodeUsage: (code: string) => void;
 
+  // Lead Management, Birthdays & WhatsApp API Dispatch (Admin CRM)
+  leads: Lead[];
+  whatsappLogs: WhatsAppMessageLog[];
+  addLead: (leadData: Omit<Lead, 'id' | 'createdAt' | 'updatedAt'>) => Lead;
+  updateLead: (id: string, updates: Partial<Lead>) => void;
+  deleteLead: (id: string) => void;
+  convertLeadToClient: (
+    leadId: string,
+    options: {
+      assignedTrainerId: string;
+      residentialAddress?: string;
+      email?: string;
+      password?: string;
+      dateOfBirth?: string;
+      gender?: Client['gender'];
+      initialAllotment?: {
+        packageDefId: string;
+        activationMode: 'PAID' | 'DUE';
+        paymentMethod?: 'Card' | 'Cash' | 'Bank Transfer' | 'Stripe';
+        promoCode?: string;
+        checkoutChargesAED?: number;
+        checkoutChargesLabel?: string;
+        vatRatePercent?: number;
+        notes?: string;
+      };
+    }
+  ) => { success: boolean; message: string; client?: Client; packageId?: string };
+  ensureBirthdayMonthPromoCode: (
+    recipientType: 'lead' | 'client',
+    recipientId: string,
+    recipientName: string
+  ) => PromoCode;
+  sendWhatsAppMessageAction: (params: {
+    recipientType: 'lead' | 'client';
+    recipientId: string;
+    recipientName: string;
+    phoneNumber: string;
+    category: WhatsAppMessageCategory;
+    messageText: string;
+    promoCode?: string;
+    useTemplate?: boolean;
+    templateName?: string;
+    languageCode?: string;
+  }) => Promise<{
+    success: boolean;
+    missingCredentials?: boolean;
+    waMeUrl: string;
+    message: string;
+    log: WhatsAppMessageLog;
+  }>;
+  recordWhatsAppWebFallback: (params: {
+    recipientType: 'lead' | 'client';
+    recipientId: string;
+    recipientName: string;
+    phoneNumber: string;
+    category: WhatsAppMessageCategory;
+    messageText: string;
+    promoCode?: string;
+  }) => WhatsAppMessageLog;
+
   // System Test Suite & Multi-Device Sync
   runSystemTests: () => TestResult[];
   testSuiteResults: TestResult[];
@@ -306,6 +460,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [settings, setSettings] = useState<SystemSettings>(initialSettings);
   const [slides, setSlides] = useState<DashboardSlide[]>(initialSlides);
   const [promoCodes, setPromoCodes] = useState<PromoCode[]>(initialPromoCodes);
+  const [leads, setLeads] = useState<Lead[]>(initialLeads);
+  const [whatsappLogs, setWhatsappLogs] = useState<WhatsAppMessageLog[]>(initialWhatsAppLogs);
+  const [packageChangeHistory, setPackageChangeHistory] = useState<PackageChangeHistory[]>(initialPackageChangeHistory);
   const [testSuiteResults, setTestSuiteResults] = useState<TestResult[]>([]);
 
   const sortPaymentsNewest = (list: PaymentRecord[]) =>
@@ -348,6 +505,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         auditsRes,
         slidesRes,
         promosRes,
+        leadsRes,
+        waLogsRes,
+        pkgHistoryRes,
       ] = await Promise.all([
         fetchCollectionFromServer<User>('users'),
         fetchCollectionFromServer<Client>('clients'),
@@ -363,6 +523,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         fetchCollectionFromServer<AuditLogItem>('auditLogs'),
         fetchCollectionFromServer<DashboardSlide>('slides'),
         fetchCollectionFromServer<PromoCode>('promoCodes'),
+        fetchCollectionFromServer<Lead>('leads'),
+        fetchCollectionFromServer<WhatsAppMessageLog>('whatsappLogs'),
+        fetchCollectionFromServer<PackageChangeHistory>('packageChangeHistory'),
       ]);
 
       if (usersRes.length > 0) setUsers(usersRes);
@@ -379,6 +542,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (auditsRes.length > 0) setAuditLogs(sortByTimestampDesc(auditsRes));
       if (slidesRes.length > 0) setSlides(slidesRes);
       if (promosRes.length > 0) setPromoCodes(promosRes);
+      setLeads(leadsRes);
+      setWhatsappLogs(
+        [...waLogsRes].sort(
+          (a, b) => (new Date(b.sentAt || 0).getTime() || 0) - (new Date(a.sentAt || 0).getTime() || 0)
+        )
+      );
+      setPackageChangeHistory(sortByTimestampDesc(pkgHistoryRes));
 
       const settingsDoc = await fetchDocumentFromServer<SystemSettings>('settings', 'global');
       if (settingsDoc) {
@@ -479,6 +649,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setPayments((prev) => prev.map((p) => (p.id === paymentId ? { ...p, clientId: client.id, notes: updatedNotes } : p)));
     await updateDocument('payments', paymentId, { clientId: client.id, notes: updatedNotes });
 
+    const matchingHistory = packageChangeHistory.filter((h) => h.paymentId === paymentId);
+    for (const h of matchingHistory) {
+      setPackageChangeHistory((prev) => prev.map((item) => (item.id === h.id ? { ...item, clientId: client.id } : item)));
+      await updateDocument('packageChangeHistory', h.id, { clientId: client.id });
+    }
+
+    if (pay.packageId) {
+      const linkedPkg = clientPackages.find((p) => p.id === pay.packageId);
+      if (linkedPkg && linkedPkg.clientId !== client.id) {
+        setClientPackages((prev) => prev.map((p) => (p.id === linkedPkg.id ? { ...p, clientId: client.id } : p)));
+        await updateDocument('clientPackages', linkedPkg.id, { clientId: client.id });
+      }
+    }
+
     logAudit('ASSIGN_STRIPE_PAYMENT', `Assigned Stripe payment ${paymentId} (AED ${pay.amountPaidAED || pay.amountAED}) to client ${client.fullName} (${client.id}).`);
     return { success: true, message: `Payment ${paymentId} assigned to ${client.fullName}!` };
   };
@@ -534,6 +718,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const unsubPromoCodes = subscribeCollection<PromoCode>('promoCodes', (items) => {
       if (items.length > 0) setPromoCodes(items);
     });
+    const unsubLeads = subscribeCollection<Lead>('leads', (items) => {
+      setLeads(
+        [...items].sort(
+          (a, b) => (new Date(b.createdAt || 0).getTime() || 0) - (new Date(a.createdAt || 0).getTime() || 0)
+        )
+      );
+    });
+    const unsubWhatsappLogs = subscribeCollection<WhatsAppMessageLog>('whatsappLogs', (items) => {
+      setWhatsappLogs(
+        [...items].sort(
+          (a, b) => (new Date(b.sentAt || 0).getTime() || 0) - (new Date(a.sentAt || 0).getTime() || 0)
+        )
+      );
+    });
+    const unsubPkgHistory = subscribeCollection<PackageChangeHistory>('packageChangeHistory', (items) => {
+      setPackageChangeHistory(sortByTimestampDesc(items));
+    });
     const unsubSettings = subscribeDocument<SystemSettings>('settings', 'global', (item) => {
       if (item) {
         setSettings({
@@ -558,6 +759,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unsubAuditLogs();
       unsubSlides();
       unsubPromoCodes();
+      unsubLeads();
+      unsubWhatsappLogs();
+      unsubPkgHistory();
       unsubSettings();
     };
   }, []);
@@ -1123,8 +1327,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       realChargeId,
       {
         baseAmountAED: targetBaseAmountAED,
+        checkoutChargesAED: earlierPkg?.checkoutChargesAED || 0,
+        checkoutChargesLabel: earlierPkg?.checkoutChargesLabel,
+        vatRatePercent: earlierPkg?.vatRatePercent ?? settings.vatRatePercent ?? 5,
         vatAmountAED: targetVatAmountAED,
         totalAmountAED: targetTotalAmountAED,
+        allotmentType: 'RENEWAL',
+        isRenewal: true,
       },
       targetBaseAmountAED,
       targetValidityDays,
@@ -1307,7 +1516,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const addClient = (clientData: Omit<Client, 'id' | 'age' | 'status' | 'createdAt'>): Client => {
-    const id = `WW-CL-${1000 + clients.length + 1}`;
+    const existingNums = clients
+      .map((c) => {
+        const match = /^WW-CL-(\d+)$/.exec(c.id);
+        return match ? parseInt(match[1], 10) : 0;
+      })
+      .filter((n) => !Number.isNaN(n));
+    let nextNum = Math.max(1000, ...existingNums) + 1;
+    let id = `WW-CL-${nextNum}`;
+    while (clients.some((c) => c.id === id)) {
+      nextNum += 1;
+      id = `WW-CL-${nextNum}`;
+    }
     const age = calculateAge(clientData.dateOfBirth);
     const normalizedEmail = (clientData.email || '').trim().toLowerCase();
     const assignedPassword = (clientData.password || '').trim() || 'Dubai2026!';
@@ -1400,6 +1620,186 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setClients((prev) => prev.map((c) => (c.id === id ? { ...c, status: 'Inactive' } : c)));
     updateDocument('clients', id, { status: 'Inactive' });
     logAudit('DEACTIVATE_CLIENT', `Deactivated client ${id}`);
+  };
+
+  const deleteClientWithData = async (
+    clientId: string
+  ): Promise<{ success: boolean; message: string; deletedRecordsCount?: number }> => {
+    if (currentUser?.role !== 'admin') {
+      return {
+        success: false,
+        message: 'Only administrators are authorized to permanently delete clients and their data.',
+      };
+    }
+
+    const targetClient = clients.find((c) => c.id === clientId);
+    const clientDisplayName = targetClient?.fullName || clientId;
+    const normalizedEmail = (targetClient?.email || '').trim().toLowerCase();
+
+    try {
+      // Collect matching client-scoped user accounts safely (never delete admin or trainer users)
+      const nonClientUserIds = new Set(
+        users.filter((u) => u.role !== 'client').map((u) => u.id)
+      );
+
+      const inMemoryClientUserIds = users
+        .filter(
+          (u) =>
+            u.role === 'client' &&
+            (u.associatedId === clientId ||
+              (targetClient?.userId && u.id === targetClient.userId) ||
+              (normalizedEmail && u.email.trim().toLowerCase() === normalizedEmail))
+        )
+        .map((u) => u.id);
+
+      const [
+        fsUserIdsByAssoc,
+        fsPkgIds,
+        fsBookingIds,
+        fsPaymentIds,
+        fsSubIds,
+        fsCardIds,
+        fsTxnIds,
+        fsPkgHistIds,
+        fsNotifByClient,
+      ] = await Promise.all([
+        findDocIdsByField('users', 'associatedId', clientId),
+        findDocIdsByField('clientPackages', 'clientId', clientId),
+        findDocIdsByField('bookings', 'clientId', clientId),
+        findDocIdsByField('payments', 'clientId', clientId),
+        findDocIdsByField('subscriptions', 'clientId', clientId),
+        findDocIdsByField('savedCards', 'clientId', clientId),
+        findDocIdsByField('transactions', 'clientId', clientId),
+        findDocIdsByField('packageChangeHistory', 'clientId', clientId),
+        findDocIdsByField('notifications', 'userId', clientId),
+      ]);
+
+      const userIdsToDelete = Array.from(
+        new Set([...inMemoryClientUserIds, ...fsUserIdsByAssoc])
+      ).filter((uid) => !nonClientUserIds.has(uid) && uid !== currentUser?.id);
+
+      const pkgIdsToDelete = Array.from(
+        new Set([
+          ...clientPackages.filter((p) => p.clientId === clientId).map((p) => p.id),
+          ...fsPkgIds,
+        ])
+      );
+
+      const bookingIdsToDelete = Array.from(
+        new Set([
+          ...bookings.filter((b) => b.clientId === clientId).map((b) => b.id),
+          ...fsBookingIds,
+        ])
+      );
+
+      const paymentIdsToDelete = Array.from(
+        new Set([
+          ...payments.filter((p) => p.clientId === clientId).map((p) => p.id),
+          ...fsPaymentIds,
+        ])
+      );
+
+      const subscriptionIdsToDelete = Array.from(
+        new Set([
+          ...subscriptions.filter((s) => s.clientId === clientId).map((s) => s.id),
+          ...fsSubIds,
+        ])
+      );
+
+      const savedCardIdsToDelete = Array.from(
+        new Set([
+          ...savedCards.filter((c) => c.clientId === clientId).map((c) => c.id),
+          ...fsCardIds,
+        ])
+      );
+
+      const transactionIdsToDelete = Array.from(
+        new Set([
+          ...transactions.filter((t) => t.clientId === clientId).map((t) => t.id),
+          ...fsTxnIds,
+        ])
+      );
+
+      const pkgHistIdsToDelete = Array.from(
+        new Set([
+          ...packageChangeHistory.filter((h) => h.clientId === clientId).map((h) => h.id),
+          ...fsPkgHistIds,
+        ])
+      );
+
+      const [fsNotifsByUserIds, fsNotifsByBookings] = await Promise.all([
+        Promise.all(userIdsToDelete.map((uid) => findDocIdsByField('notifications', 'userId', uid))),
+        Promise.all(bookingIdsToDelete.map((bid) => findDocIdsByField('notifications', 'bookingId', bid))),
+      ]);
+
+      const userIdSet = new Set(userIdsToDelete);
+      const bookingIdSet = new Set(bookingIdsToDelete);
+      const notificationIdsToDelete = Array.from(
+        new Set([
+          ...notifications
+            .filter(
+              (n) =>
+                n.userId === clientId ||
+                userIdSet.has(n.userId) ||
+                (n.bookingId ? bookingIdSet.has(n.bookingId) : false)
+            )
+            .map((n) => n.id),
+          ...fsNotifByClient,
+          ...fsNotifsByUserIds.flat(),
+          ...fsNotifsByBookings.flat(),
+        ])
+      );
+
+      const targets: Array<{ collectionName: string; docId: string }> = [
+        { collectionName: 'clients', docId: clientId },
+        ...userIdsToDelete.map((docId) => ({ collectionName: 'users', docId })),
+        ...pkgIdsToDelete.map((docId) => ({ collectionName: 'clientPackages', docId })),
+        ...bookingIdsToDelete.map((docId) => ({ collectionName: 'bookings', docId })),
+        ...paymentIdsToDelete.map((docId) => ({ collectionName: 'payments', docId })),
+        ...subscriptionIdsToDelete.map((docId) => ({ collectionName: 'subscriptions', docId })),
+        ...savedCardIdsToDelete.map((docId) => ({ collectionName: 'savedCards', docId })),
+        ...transactionIdsToDelete.map((docId) => ({ collectionName: 'transactions', docId })),
+        ...pkgHistIdsToDelete.map((docId) => ({ collectionName: 'packageChangeHistory', docId })),
+        ...notificationIdsToDelete.map((docId) => ({ collectionName: 'notifications', docId })),
+      ];
+
+      const deletedRecordsCount = await deleteDocumentsBatch(targets);
+
+      const pkgIdSet = new Set(pkgIdsToDelete);
+      const paymentIdSet = new Set(paymentIdsToDelete);
+      const subIdSet = new Set(subscriptionIdsToDelete);
+      const cardIdSet = new Set(savedCardIdsToDelete);
+      const txnIdSet = new Set(transactionIdsToDelete);
+      const pkgHistIdSet = new Set(pkgHistIdsToDelete);
+      const notifIdSet = new Set(notificationIdsToDelete);
+
+      setClients((prev) => prev.filter((c) => c.id !== clientId));
+      setUsers((prev) => prev.filter((u) => !userIdSet.has(u.id)));
+      setClientPackages((prev) => prev.filter((p) => p.clientId !== clientId && !pkgIdSet.has(p.id)));
+      setBookings((prev) => prev.filter((b) => b.clientId !== clientId && !bookingIdSet.has(b.id)));
+      setPayments((prev) => prev.filter((p) => p.clientId !== clientId && !paymentIdSet.has(p.id)));
+      setSubscriptions((prev) => prev.filter((s) => s.clientId !== clientId && !subIdSet.has(s.id)));
+      setSavedCards((prev) => prev.filter((c) => c.clientId !== clientId && !cardIdSet.has(c.id)));
+      setTransactions((prev) => prev.filter((t) => t.clientId !== clientId && !txnIdSet.has(t.id)));
+      setPackageChangeHistory((prev) => prev.filter((h) => h.clientId !== clientId && !pkgHistIdSet.has(h.id)));
+      setNotifications((prev) => prev.filter((n) => !notifIdSet.has(n.id)));
+
+      logAudit(
+        'DELETE_CLIENT',
+        `Permanently deleted client ${clientDisplayName} (${clientId}) and ${deletedRecordsCount} associated database records (packages, package history, bookings, payments, subscriptions, cards, transactions, notifications, health records, and portal account).`
+      );
+
+      return {
+        success: true,
+        message: `Permanently deleted ${clientDisplayName} (${clientId}) along with ${Math.max(0, deletedRecordsCount - 1)} associated data records.`,
+        deletedRecordsCount,
+      };
+    } catch (error: any) {
+      return {
+        success: false,
+        message: `Failed to delete client data: ${error?.message || 'Unexpected database error.'}`,
+      };
+    }
   };
 
   const addClientHealthIssue = (clientId: string, issue: Omit<HealthIssueNote, 'id' | 'dateReported'>): HealthIssueNote => {
@@ -1561,7 +1961,121 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     logAudit('SAVE_PACKAGE_DEF', `Saved package definition ${pkg.name} - AED ${pkg.priceAED}`);
   };
 
-  // Purchase Package with strict session credit allocation and 30-day expiry calculation
+  // Helper: Resolve whether a client originated from Lead Conversion
+  const isClientConvertedFromLead = (clientObj?: Client, explicitLeadId?: string): string | undefined => {
+    if (explicitLeadId) return explicitLeadId;
+    if (!clientObj) return undefined;
+    if (clientObj.sourceLeadId) return clientObj.sourceLeadId;
+    const matchedLead = leads.find(
+      (l) => l.convertedClientId === clientObj.id && l.stage === 'Converted'
+    );
+    return matchedLead?.id;
+  };
+
+  // Link an existing client as converted from Leads CRM (creates a Converted Lead link if none existed)
+  const linkClientAsConvertedLead = (clientId: string): { success: boolean; message: string; lead?: Lead } => {
+    const client = clients.find((c) => c.id === clientId);
+    if (!client) {
+      return { success: false, message: 'Client record not found.' };
+    }
+    const existingLeadId = isClientConvertedFromLead(client);
+    if (existingLeadId) {
+      const leadObj = leads.find((l) => l.id === existingLeadId);
+      return { success: true, message: `Client is already linked to converted lead ${existingLeadId}.`, lead: leadObj };
+    }
+
+    const nowIso = new Date().toISOString();
+    // If there is an unconverted lead matching email or phone, convert that lead rather than duplicating
+    const matchingUnconverted = leads.find(
+      (l) =>
+        l.stage !== 'Converted' &&
+        ((client.email && l.email && l.email.toLowerCase() === client.email.toLowerCase()) ||
+          (client.whatsappNumber &&
+            l.whatsappNumber.replace(/\D/g, '') === client.whatsappNumber.replace(/\D/g, '')))
+    );
+
+    if (matchingUnconverted) {
+      const updatedLead: Lead = {
+        ...matchingUnconverted,
+        stage: 'Converted',
+        convertedClientId: client.id,
+        updatedAt: nowIso,
+      };
+      setLeads((prev) => prev.map((l) => (l.id === matchingUnconverted.id ? updatedLead : l)));
+      updateDocument('leads', matchingUnconverted.id, {
+        stage: 'Converted',
+        convertedClientId: client.id,
+        updatedAt: nowIso,
+      });
+      setClients((prev) =>
+        prev.map((c) =>
+          c.id === client.id
+            ? { ...c, sourceLeadId: matchingUnconverted.id, convertedFromLeadAt: nowIso }
+            : c
+        )
+      );
+      updateDocument('clients', client.id, {
+        sourceLeadId: matchingUnconverted.id,
+        convertedFromLeadAt: nowIso,
+      });
+      logAudit('CONVERT_LEAD_TO_CLIENT', `Converted matching lead ${matchingUnconverted.id} and linked to client ${client.id}.`);
+      return {
+        success: true,
+        message: `Matched & converted lead ${matchingUnconverted.fullName} (${matchingUnconverted.id}) for ${client.fullName}.`,
+        lead: updatedLead,
+      };
+    }
+
+    // Create a Converted Lead CRM record for this client
+    const existingNums = leads
+      .map((l) => {
+        const match = /^WW-LD-(\d+)$/.exec(l.id);
+        return match ? parseInt(match[1], 10) : 0;
+      })
+      .filter((n) => !Number.isNaN(n));
+    let nextNum = Math.max(3000, ...existingNums) + 1;
+    let leadId = `WW-LD-${nextNum}`;
+    while (leads.some((l) => l.id === leadId)) {
+      nextNum += 1;
+      leadId = `WW-LD-${nextNum}`;
+    }
+
+    const createdLead: Lead = {
+      id: leadId,
+      fullName: client.fullName,
+      email: client.email,
+      whatsappNumber: client.whatsappNumber,
+      dateOfBirth: client.dateOfBirth,
+      communityName: client.communityName,
+      source: 'Walk-In',
+      stage: 'Converted',
+      assignedTrainerId: client.assignedTrainerId,
+      convertedClientId: client.id,
+      notes: `Lead record linked & converted for client ${client.id}.`,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    setLeads((prev) => [createdLead, ...prev]);
+    setDocument('leads', createdLead.id, createdLead);
+    setClients((prev) =>
+      prev.map((c) =>
+        c.id === client.id ? { ...c, sourceLeadId: createdLead.id, convertedFromLeadAt: nowIso } : c
+      )
+    );
+    updateDocument('clients', client.id, {
+      sourceLeadId: createdLead.id,
+      convertedFromLeadAt: nowIso,
+    });
+    logAudit('LINK_CONVERTED_LEAD', `Created & marked lead ${leadId} as Converted for client ${client.fullName} (${client.id}).`);
+    return {
+      success: true,
+      message: `Client ${client.fullName} is now linked as a Converted Lead (${leadId}) and eligible for Initial Package Allotment.`,
+      lead: createdLead,
+    };
+  };
+
+  // Purchase / Initial Allotment Package with strict lead-conversion, no-duplicate-allotment, checkout charges, and configurable VAT
   const purchasePackage = (
     clientId: string,
     packageDefId: string,
@@ -1570,15 +2084,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     cardDetails?: { brand: string; last4: string },
     recurringConsent?: boolean,
     customStripeChargeId?: string,
-    discountInfo?: { discountCode?: string; discountAmountAED?: number; baseAmountAED?: number; vatAmountAED?: number; totalAmountAED?: number },
+    discountInfo?: {
+      discountCode?: string;
+      discountAmountAED?: number;
+      checkoutChargesAED?: number;
+      checkoutChargesLabel?: string;
+      vatRatePercent?: number;
+      baseAmountAED?: number;
+      vatAmountAED?: number;
+      totalAmountAED?: number;
+      allotmentType?: PackageAllotmentType;
+      sourceLeadId?: string;
+      isRenewal?: boolean;
+      notes?: string;
+    },
     customPriceAED?: number,
     customValidityDays?: number,
     customPackageName?: string,
     customSessionCount?: number,
-    stripeCustomerId?: string
+    stripeCustomerId?: string,
+    resolvedClientOverride?: Client
   ) => {
     const pkgDef = packageDefinitions.find((p) => p.id === packageDefId);
-    const client = clients.find((c) => c.id === clientId);
+    const client = resolvedClientOverride || clients.find((c) => c.id === clientId);
 
     if (!pkgDef || !client) {
       return { success: false, message: 'Invalid package definition or client.' };
@@ -1588,6 +2116,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: 'Recurring subscription requires explicit consent authorization.' };
     }
 
+    const isRenewal = Boolean(discountInfo?.isRenewal || discountInfo?.allotmentType === 'RENEWAL');
+    const existingClientPackages = clientPackages.filter((p) => p.clientId === clientId);
+
+    if (!isRenewal) {
+      // Enforce Rule 1: After initial package allotment, only Upgrade or Downgrade is allowed
+      if (existingClientPackages.length > 0) {
+        return {
+          success: false,
+          message:
+            'This client has already received an initial package allotment. After allotment, you can only Upgrade or Downgrade the package.',
+        };
+      }
+      // Enforce Rule 2: Initial allotment is allowed ONLY when the Lead is converted into a Client
+      const resolvedLeadId = isClientConvertedFromLead(client, discountInfo?.sourceLeadId);
+      if (!resolvedLeadId) {
+        return {
+          success: false,
+          message:
+            'Package allotment is only allowed once the Lead is converted into a Client in Leads CRM.',
+        };
+      }
+    }
+
     const effectivePrice = customPriceAED !== undefined ? customPriceAED : pkgDef.priceAED;
     const effectivePackageName = customPackageName || pkgDef.name;
     const effectiveSessionCount = customSessionCount !== undefined ? customSessionCount : pkgDef.sessionCount;
@@ -1595,17 +2146,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const startDate = formatDubaiDate(new Date());
     const expiryDate = calculateExpiryDate(startDate, effectiveValidityDays);
+    const nowIso = new Date().toISOString();
     const pkgId = `PKG-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
     const payRef = `PAY-${Math.floor(7000 + Math.random() * 9000)}`;
+    const changeId = !isRenewal ? `PCH-${Date.now()}-${Math.floor(Math.random() * 1000)}` : undefined;
     const subRef = isRecurring ? `SUB-${Math.floor(4000 + Math.random() * 9000)}` : undefined;
-    const txRef = customStripeChargeId || `tx_stripe_${Date.now()}`;
+    const txRef = customStripeChargeId || (paymentMethod === 'Stripe' ? `tx_stripe_${Date.now()}` : `tx_${paymentMethod.toLowerCase().replace(/\s+/g, '_')}_${Date.now()}`);
 
-    // Financial Breakdown: Base Price (excl VAT) - Discount + 5% VAT added separately
     const basePrice = discountInfo?.baseAmountAED !== undefined ? discountInfo.baseAmountAED : effectivePrice;
     const discountAmt = discountInfo?.discountAmountAED || 0;
-    const subtotal = Math.max(0, basePrice - discountAmt);
-    const vatAmt = discountInfo?.vatAmountAED !== undefined ? discountInfo.vatAmountAED : Math.round(subtotal * 0.05 * 100) / 100;
-    const totalAmount = discountInfo?.totalAmountAED !== undefined ? discountInfo.totalAmountAED : Math.round((subtotal + vatAmt) * 100) / 100;
+    const checkoutChargesAED = discountInfo?.checkoutChargesAED ?? settings.defaultCheckoutChargeAED ?? 0;
+    const checkoutChargesLabel =
+      checkoutChargesAED > 0
+        ? (discountInfo?.checkoutChargesLabel || settings.defaultCheckoutChargeLabel || 'Checkout & Registration Fee')
+        : undefined;
+    const vatRatePercent = discountInfo?.vatRatePercent ?? settings.vatRatePercent ?? 5;
+
+    const computed = calculatePackageCheckoutBreakdown({
+      basePriceAED: basePrice,
+      discountAmountAED: discountAmt,
+      checkoutChargesAED,
+      vatRatePercent,
+    });
+    const vatAmt = discountInfo?.vatAmountAED !== undefined ? discountInfo.vatAmountAED : computed.vatAmountAED;
+    const totalAmount = discountInfo?.totalAmountAED !== undefined ? discountInfo.totalAmountAED : computed.totalAmountAED;
+
+    const allotmentType: PackageAllotmentType = isRenewal ? 'RENEWAL' : 'ALLOTMENT';
+    const resolvedLeadId = isClientConvertedFromLead(client, discountInfo?.sourceLeadId);
 
     // Create payment record
     const newPayment: PaymentRecord = {
@@ -1613,22 +2180,29 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       clientId,
       packageId: pkgId,
       packageName: effectivePackageName,
-      baseAmountAED: basePrice,
-      discountAmountAED: discountAmt,
+      baseAmountAED: computed.basePriceAED,
+      discountAmountAED: computed.discountAmountAED,
       discountCode: discountInfo?.discountCode,
-      subtotalAED: subtotal,
+      checkoutChargesAED: computed.checkoutChargesAED,
+      ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+      subtotalAED: computed.taxableSubtotalAED,
+      vatRatePercent: computed.vatRatePercent,
       vatAmountAED: vatAmt,
       amountAED: totalAmount,
       amountPaidAED: totalAmount,
       outstandingBalanceAED: 0,
       paymentDate: startDate,
+      paidAt: nowIso,
       paymentMethod,
       transactionReference: txRef,
       stripePaymentIntentId: customStripeChargeId || txRef,
       status: 'Paid',
-      createdAt: new Date().toISOString(),
+      allotmentType,
+      ...(changeId ? { packageChangeId: changeId } : {}),
+      ...(discountInfo?.notes ? { notes: discountInfo.notes } : {}),
+      createdAt: nowIso,
     };
-    setPayments((prev) => [newPayment, ...prev]);
+    setPayments((prev) => sortPaymentsNewest([newPayment, ...prev]));
     setDocument('payments', newPayment.id, newPayment);
 
     // Create subscription record if recurring (Strictly 1 Active Subscription per Client Account)
@@ -1640,7 +2214,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         : '';
 
       setSubscriptions((prev) => {
-        // Cancel all existing non-cancelled subscriptions for this specific client
         const updated = prev.map((s) => {
           if (s.clientId === clientId && s.status !== 'Cancelled') {
             updateDocument('subscriptions', s.id, { status: 'Cancelled' as const });
@@ -1664,7 +2237,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           stripeCustomerId: effectiveCustomerId,
           stripeSubscriptionId: `sub_stripe_${Date.now()}`,
           authorizationConsentGiven: true,
-          createdAt: new Date().toISOString(),
+          createdAt: nowIso,
         };
 
         setDocument('subscriptions', newSub.id, newSub);
@@ -1692,9 +2265,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       clientId,
       packageDefinitionId: pkgDef.id,
       packageName: effectivePackageName,
-      basePriceAED: basePrice,
+      basePriceAED: computed.basePriceAED,
+      ...(discountInfo?.discountCode ? { discountCode: discountInfo.discountCode } : {}),
+      discountAmountAED: computed.discountAmountAED,
+      checkoutChargesAED: computed.checkoutChargesAED,
+      ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+      vatRatePercent: computed.vatRatePercent,
       vatAmountAED: vatAmt,
       packagePriceAED: totalAmount,
+      allotmentType,
+      ...(resolvedLeadId ? { sourceLeadId: resolvedLeadId } : {}),
       totalSessions: effectiveSessionCount,
       completedSessions: 0,
       refundedSessions: 0,
@@ -1707,10 +2287,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       status: 'Active',
       paymentReference: payRef,
       subscriptionReference: subRef,
-      purchasedAt: new Date().toISOString(),
+      purchasedAt: nowIso,
     };
     setClientPackages((prev) => {
-      // Enforce strictly 1 Active package per client account
       const updatedPrev = prev.map((p) => {
         if (p.clientId === clientId && p.status === 'Active') {
           const supersededStatus = (p.remainingSessions === 0 ? 'Completed' : 'Expired') as 'Completed' | 'Expired';
@@ -1722,21 +2301,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return p;
       });
-      return [newClientPackage, ...updatedPrev];
+      return sortClientPackagesNewest([newClientPackage, ...updatedPrev]);
     });
     setDocument('clientPackages', newClientPackage.id, newClientPackage);
+
+    // Record Initial Allotment in PackageChangeHistory
+    if (!isRenewal && changeId) {
+      const historyEntry: PackageChangeHistory = {
+        id: changeId,
+        clientId,
+        clientName: client.fullName,
+        changeType: 'ALLOTMENT',
+        toPackageId: pkgId,
+        toPackageDefinitionId: pkgDef.id,
+        toPackageName: effectivePackageName,
+        toSessionCount: effectiveSessionCount,
+        toPriceAED: computed.basePriceAED,
+        carriedOverCredits: 0,
+        allocatedCredits: effectiveSessionCount,
+        basePriceAED: computed.basePriceAED,
+        ...(discountInfo?.discountCode ? { discountCode: discountInfo.discountCode } : {}),
+        discountAmountAED: computed.discountAmountAED,
+        checkoutChargesAED: computed.checkoutChargesAED,
+        ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+        vatRatePercent: computed.vatRatePercent,
+        vatAmountAED: vatAmt,
+        totalAmountAED: totalAmount,
+        priceDifferenceAED: computed.basePriceAED,
+        paymentId: payRef,
+        paymentStatus: 'Paid',
+        paymentMethod,
+        ...(resolvedLeadId ? { sourceLeadId: resolvedLeadId } : {}),
+        ...(discountInfo?.notes ? { notes: discountInfo.notes } : {}),
+        performedByUserId: currentUser?.id || clientId,
+        performedByName: currentUser?.name || client.fullName,
+        performedByRole: currentUser?.role || 'client',
+        timestamp: nowIso,
+      };
+      setPackageChangeHistory((prev) => sortByTimestampDesc([historyEntry, ...prev]));
+      setDocument('packageChangeHistory', historyEntry.id, historyEntry);
+    }
 
     // Create transaction ledger entry
     const newTxn: SessionTransaction = {
       id: `TXN-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       clientId,
       packageId: pkgId,
-      timestamp: new Date().toISOString(),
+      timestamp: nowIso,
       type: 'PURCHASE_ALLOCATION',
       creditChange: effectiveSessionCount,
       previousBalance: 0,
       newBalance: effectiveSessionCount,
-      reason: `Purchased ${effectivePackageName} (${effectiveSessionCount} sessions). Base AED ${basePrice} + 5% VAT AED ${vatAmt} = Total AED ${totalAmount}. Expiry set to ${expiryDate}`,
+      reason: `${isRenewal ? 'Auto-Renewed' : 'Initial Package Allotment:'} ${effectivePackageName} (${effectiveSessionCount} sessions). Base AED ${computed.basePriceAED}${computed.checkoutChargesAED > 0 ? ` + Charges AED ${computed.checkoutChargesAED}` : ''} + ${computed.vatRatePercent}% VAT AED ${vatAmt} = Total AED ${totalAmount}. Expiry: ${expiryDate}`,
       responsibleUserId: currentUser?.id || clientId,
       responsibleRole: currentUser?.role || 'client',
     };
@@ -1744,18 +2360,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setDocument('transactions', newTxn.id, newTxn);
 
     logAudit(
-      'PACKAGE_PURCHASED',
-      `Client ${client.fullName} purchased ${effectivePackageName} (Base AED ${basePrice} + 5% VAT AED ${vatAmt} = Total AED ${totalAmount}). Allocated ${effectiveSessionCount} credits. Expiry: ${expiryDate}`
+      isRenewal ? 'PACKAGE_RENEWAL' : 'INITIAL_PACKAGE_ALLOTMENT',
+      `${client.fullName} (${clientId}) allotted ${effectivePackageName} (Base AED ${computed.basePriceAED} + Charges AED ${computed.checkoutChargesAED} + VAT AED ${vatAmt} = Total AED ${totalAmount}). Allocated ${effectiveSessionCount} credits. Payment: ${payRef}.`
     );
 
     return {
       success: true,
-      message: `Package successfully purchased! ${effectiveSessionCount} credits allocated. Valid until ${expiryDate}.`,
+      message: `Package allotted! ${effectiveSessionCount} credits active until ${expiryDate}. Payment ${payRef} recorded (AED ${totalAmount}).`,
       packageId: pkgId,
     };
   };
 
-  // Create Due Package (Admin allocates package with status 'Pending Payment', calculating 5% VAT on base price)
+  // Create Due Package (Initial Allotment Pending Payment — strictly requires Lead Conversion & no prior package)
   const createDuePackage = (
     clientId: string,
     packageDefId: string,
@@ -1764,19 +2380,44 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       customValidityDays?: number;
       customSessionCount?: number;
       customName?: string;
+      sourceLeadId?: string;
+      notes?: string;
       discountInfo?: {
         discountCode?: string;
         discountAmountAED?: number;
+        checkoutChargesAED?: number;
+        checkoutChargesLabel?: string;
+        vatRatePercent?: number;
         vatAmountAED?: number;
         totalAmountAED?: number;
       };
-    }
+    },
+    resolvedClientOverride?: Client
   ) => {
     const pkgDef = packageDefinitions.find((p) => p.id === packageDefId);
-    const client = clients.find((c) => c.id === clientId);
+    const client = resolvedClientOverride || clients.find((c) => c.id === clientId);
 
     if (!pkgDef || !client) {
       return { success: false, message: 'Invalid package definition or client.' };
+    }
+
+    // Enforce Rule 1: Only initial allotment via createDuePackage; subsequent changes must go through Upgrade/Downgrade
+    if (clientPackages.some((p) => p.clientId === clientId)) {
+      return {
+        success: false,
+        message:
+          'This client already has an allotted package. After initial allotment, please use Upgrade / Downgrade Only.',
+      };
+    }
+
+    // Enforce Rule 2: Lead must be converted into Client before package allotment
+    const resolvedLeadId = isClientConvertedFromLead(client, customOptions?.sourceLeadId);
+    if (!resolvedLeadId) {
+      return {
+        success: false,
+        message:
+          'Package allotment is only permitted once the Lead has been converted into a Client in Leads CRM.',
+      };
     }
 
     const effectiveBasePrice = customOptions?.customPriceAED !== undefined ? customOptions.customPriceAED : pkgDef.priceAED;
@@ -1785,30 +2426,50 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const effectiveValidityDays = customOptions?.customValidityDays !== undefined ? customOptions.customValidityDays : (pkgDef.validityDays || 30);
 
     const discountAmount = customOptions?.discountInfo?.discountAmountAED || 0;
-    const subtotal = Math.max(0, effectiveBasePrice - discountAmount);
-    // Explicit 5% UAE VAT calculation on the base price
-    const vatAmount = customOptions?.discountInfo?.vatAmountAED !== undefined
-      ? customOptions.discountInfo.vatAmountAED
-      : Math.round(subtotal * 0.05 * 100) / 100;
-    const totalAmount = customOptions?.discountInfo?.totalAmountAED !== undefined
-      ? customOptions.discountInfo.totalAmountAED
-      : Math.round((subtotal + vatAmount) * 100) / 100;
+    const checkoutChargesAED =
+      customOptions?.discountInfo?.checkoutChargesAED ?? settings.defaultCheckoutChargeAED ?? 0;
+    const checkoutChargesLabel =
+      checkoutChargesAED > 0
+        ? (customOptions?.discountInfo?.checkoutChargesLabel ||
+            settings.defaultCheckoutChargeLabel ||
+            'Checkout & Registration Fee')
+        : undefined;
+    const vatRatePercent = customOptions?.discountInfo?.vatRatePercent ?? settings.vatRatePercent ?? 5;
+
+    const computed = calculatePackageCheckoutBreakdown({
+      basePriceAED: effectiveBasePrice,
+      discountAmountAED: discountAmount,
+      checkoutChargesAED,
+      vatRatePercent,
+    });
+    const vatAmount =
+      customOptions?.discountInfo?.vatAmountAED !== undefined
+        ? customOptions.discountInfo.vatAmountAED
+        : computed.vatAmountAED;
+    const totalAmount =
+      customOptions?.discountInfo?.totalAmountAED !== undefined
+        ? customOptions.discountInfo.totalAmountAED
+        : computed.totalAmountAED;
 
     const startDate = formatDubaiDate(new Date());
     const expiryDate = calculateExpiryDate(startDate, effectiveValidityDays);
+    const nowIso = new Date().toISOString();
     const pkgId = `PKG-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
     const payRef = `PAY-${Math.floor(7000 + Math.random() * 9000)}`;
+    const changeId = `PCH-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
-    // Create Payment Record with status 'Pending' including full VAT breakdown
     const newPayment: PaymentRecord = {
       id: payRef,
       clientId,
       packageId: pkgId,
       packageName: effectivePackageName,
-      baseAmountAED: effectiveBasePrice,
-      discountAmountAED: discountAmount,
+      baseAmountAED: computed.basePriceAED,
+      discountAmountAED: computed.discountAmountAED,
       discountCode: customOptions?.discountInfo?.discountCode,
-      subtotalAED: subtotal,
+      checkoutChargesAED: computed.checkoutChargesAED,
+      ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+      subtotalAED: computed.taxableSubtotalAED,
+      vatRatePercent: computed.vatRatePercent,
       vatAmountAED: vatAmount,
       amountAED: totalAmount,
       amountPaidAED: 0,
@@ -1817,18 +2478,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       paymentMethod: 'Card',
       transactionReference: `invoice_due_${Date.now()}`,
       status: 'Pending',
-      createdAt: new Date().toISOString(),
+      allotmentType: 'ALLOTMENT',
+      packageChangeId: changeId,
+      ...(customOptions?.notes ? { notes: customOptions.notes } : {}),
+      createdAt: nowIso,
     };
 
-    // Create ClientPackage with status 'Pending Payment' and 0 remaining sessions until paid
     const newClientPackage: ClientPackage = {
       id: pkgId,
       clientId,
       packageDefinitionId: pkgDef.id,
       packageName: effectivePackageName,
-      basePriceAED: effectiveBasePrice,
+      basePriceAED: computed.basePriceAED,
+      ...(customOptions?.discountInfo?.discountCode ? { discountCode: customOptions.discountInfo.discountCode } : {}),
+      discountAmountAED: computed.discountAmountAED,
+      checkoutChargesAED: computed.checkoutChargesAED,
+      ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+      vatRatePercent: computed.vatRatePercent,
       vatAmountAED: vatAmount,
       packagePriceAED: totalAmount,
+      allotmentType: 'ALLOTMENT',
+      ...(resolvedLeadId ? { sourceLeadId: resolvedLeadId } : {}),
       totalSessions: effectiveSessionCount,
       completedSessions: 0,
       refundedSessions: 0,
@@ -1840,25 +2510,58 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       expiryDate,
       status: 'Pending Payment',
       paymentReference: payRef,
-      purchasedAt: new Date().toISOString(),
+      purchasedAt: nowIso,
     };
 
-    setPayments((prev) => [newPayment, ...prev]);
-    setClientPackages((prev) => [newClientPackage, ...prev]);
+    const historyEntry: PackageChangeHistory = {
+      id: changeId,
+      clientId,
+      clientName: client.fullName,
+      changeType: 'ALLOTMENT',
+      toPackageId: pkgId,
+      toPackageDefinitionId: pkgDef.id,
+      toPackageName: effectivePackageName,
+      toSessionCount: effectiveSessionCount,
+      toPriceAED: computed.basePriceAED,
+      carriedOverCredits: 0,
+      allocatedCredits: effectiveSessionCount,
+      basePriceAED: computed.basePriceAED,
+      ...(customOptions?.discountInfo?.discountCode ? { discountCode: customOptions.discountInfo.discountCode } : {}),
+      discountAmountAED: computed.discountAmountAED,
+      checkoutChargesAED: computed.checkoutChargesAED,
+      ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+      vatRatePercent: computed.vatRatePercent,
+      vatAmountAED: vatAmount,
+      totalAmountAED: totalAmount,
+      priceDifferenceAED: computed.basePriceAED,
+      paymentId: payRef,
+      paymentStatus: 'Pending',
+      paymentMethod: 'Card',
+      ...(resolvedLeadId ? { sourceLeadId: resolvedLeadId } : {}),
+      ...(customOptions?.notes ? { notes: customOptions.notes } : {}),
+      performedByUserId: currentUser?.id || 'USR-ADMIN-1',
+      performedByName: currentUser?.name || 'Admin',
+      performedByRole: currentUser?.role || 'admin',
+      timestamp: nowIso,
+    };
+
+    setPayments((prev) => sortPaymentsNewest([newPayment, ...prev]));
+    setClientPackages((prev) => sortClientPackagesNewest([newClientPackage, ...prev]));
+    setPackageChangeHistory((prev) => sortByTimestampDesc([historyEntry, ...prev]));
     setDocument('payments', newPayment.id, newPayment);
     setDocument('clientPackages', newClientPackage.id, newClientPackage);
+    setDocument('packageChangeHistory', historyEntry.id, historyEntry);
 
-    // Create notification for Client
     const clientUser = users.find((u) => u.associatedId === clientId || u.email.toLowerCase() === client.email.toLowerCase());
     if (clientUser) {
       const notif: NotificationItem = {
         id: `NOTIF-${Date.now()}`,
         userId: clientUser.id,
         title: `Payment Due: ${effectivePackageName}`,
-        message: `Admin has assigned ${effectivePackageName} (Base AED ${effectiveBasePrice} + 5% VAT AED ${vatAmount} = Total Due AED ${totalAmount}). Please pay via your client portal to activate your plan.`,
+        message: `Admin allotted ${effectivePackageName} (Base AED ${computed.basePriceAED}${computed.checkoutChargesAED > 0 ? ` + Charges AED ${computed.checkoutChargesAED}` : ''} + ${computed.vatRatePercent}% VAT AED ${vatAmount} = Total Due AED ${totalAmount}). Please pay via your portal to activate sessions.`,
         type: 'payment',
         read: false,
-        timestamp: new Date().toISOString(),
+        timestamp: nowIso,
       };
       setNotifications((prev) => [notif, ...prev]);
       setDocument('notifications', notif.id, notif);
@@ -1866,30 +2569,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     logAudit(
       'CREATE_DUE_PACKAGE',
-      `Assigned due package ${effectivePackageName} (Base AED ${effectiveBasePrice} + 5% VAT AED ${vatAmount} = Total AED ${totalAmount}) to ${client.fullName} (${clientId}). Payment pending client card authorization.`
+      `Assigned due package ${effectivePackageName} (Base AED ${computed.basePriceAED} + Charges AED ${computed.checkoutChargesAED} + VAT AED ${vatAmount} = Total AED ${totalAmount}) to ${client.fullName} (${clientId}). Payment ${payRef} pending.`
     );
 
     return {
       success: true,
-      message: `Package invoice created for ${client.fullName}! Base: AED ${effectiveBasePrice} + 5% VAT: AED ${vatAmount} = Total Due: AED ${totalAmount}. Payment request sent to client portal.`,
+      message: `Initial allotment invoice created for ${client.fullName}! Base AED ${computed.basePriceAED}${computed.checkoutChargesAED > 0 ? ` + Charges AED ${computed.checkoutChargesAED}` : ''} + ${computed.vatRatePercent}% VAT AED ${vatAmount} = Total Due: AED ${totalAmount}.`,
       packageId: pkgId,
     };
   };
 
-  // Switch / Change Client Package from Admin Panel
-  const switchClientPackage = (
+  // Upgrade or Downgrade Client Package (Enforced ONLY after initial allotment; maintains full linked history & payments)
+  const upgradeOrDowngradePackage = (
     clientId: string,
     newPackageDefId: string,
     options?: {
+      changeType?: 'UPGRADE' | 'DOWNGRADE';
       activationMode: 'PAID' | 'DUE';
       paymentMethod?: 'Card' | 'Cash' | 'Bank Transfer' | 'Stripe';
+      cardDetails?: { brand: string; last4: string };
+      isRecurring?: boolean;
+      recurringConsent?: boolean;
+      customStripeChargeId?: string;
+      stripeCustomerId?: string;
       carryOverCredits?: boolean;
       customPriceAED?: number;
       customValidityDays?: number;
       customSessionCount?: number;
+      promoCode?: string;
+      discountAmountAED?: number;
+      checkoutChargesAED?: number;
+      checkoutChargesLabel?: string;
+      vatRatePercent?: number;
       notes?: string;
     }
-  ) => {
+  ): { success: boolean; message: string; packageId?: string; changeType?: 'UPGRADE' | 'DOWNGRADE' } => {
     const pkgDef = packageDefinitions.find((p) => p.id === newPackageDefId);
     const client = clients.find((c) => c.id === clientId);
 
@@ -1897,51 +2611,205 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return { success: false, message: 'Invalid package definition or client.' };
     }
 
+    const clientPkgsForClient = sortClientPackagesNewest(
+      clientPackages.filter((p) => p.clientId === clientId)
+    );
+    if (clientPkgsForClient.length === 0) {
+      return {
+        success: false,
+        message:
+          'Upgrade / Downgrade is only allowed after an initial package has been allotted to a converted client.',
+      };
+    }
+
+    const previousPkg =
+      clientPkgsForClient.find((p) => p.status === 'Active') ||
+      clientPkgsForClient.find((p) => p.status === 'Pending Payment') ||
+      clientPkgsForClient[0];
+
     const activationMode = options?.activationMode || 'PAID';
     const paymentMethod = options?.paymentMethod || 'Card';
     const effectiveBasePrice = options?.customPriceAED !== undefined ? options.customPriceAED : pkgDef.priceAED;
-    const vatAmount = Math.round(effectiveBasePrice * 0.05 * 100) / 100;
-    const totalAmount = Math.round((effectiveBasePrice + vatAmount) * 100) / 100;
     const effectiveValidityDays = options?.customValidityDays !== undefined ? options.customValidityDays : (pkgDef.validityDays || 30);
     const baseSessionCount = options?.customSessionCount !== undefined ? options.customSessionCount : pkgDef.sessionCount;
 
-    // Find current active package if any
-    const existingActivePkg = clientPackages.find((p) => p.clientId === clientId && p.status === 'Active');
-    const carriedCredits = (options?.carryOverCredits && existingActivePkg) ? existingActivePkg.remainingSessions : 0;
+    const prevPkgDef = packageDefinitions.find((d) => d.id === previousPkg.packageDefinitionId);
+    const previousBasePrice = previousPkg.basePriceAED ?? prevPkgDef?.priceAED ?? Math.round((previousPkg.packagePriceAED / 1.05) * 100) / 100;
+    const previousBaseSessions = prevPkgDef?.sessionCount ?? previousPkg.totalSessions;
+
+    if (
+      previousPkg.status === 'Active' &&
+      previousPkg.packageDefinitionId === newPackageDefId &&
+      effectiveBasePrice === previousBasePrice &&
+      baseSessionCount === previousPkg.totalSessions &&
+      !options?.changeType
+    ) {
+      return {
+        success: false,
+        message: 'Client is already active on this package tier. Select a higher plan to Upgrade or lower plan to Downgrade.',
+      };
+    }
+
+    // Automatically classify UPGRADE vs DOWNGRADE unless explicitly chosen when tiers match
+    let resolvedChangeType: 'UPGRADE' | 'DOWNGRADE' = options?.changeType || 'UPGRADE';
+    if (!options?.changeType) {
+      if (effectiveBasePrice > previousBasePrice) {
+        resolvedChangeType = 'UPGRADE';
+      } else if (effectiveBasePrice < previousBasePrice) {
+        resolvedChangeType = 'DOWNGRADE';
+      } else if (baseSessionCount >= previousBaseSessions) {
+        resolvedChangeType = 'UPGRADE';
+      } else {
+        resolvedChangeType = 'DOWNGRADE';
+      }
+    }
+
+    // Promo validation
+    let discountAmount = options?.discountAmountAED || 0;
+    let appliedPromoCode = options?.promoCode?.trim().toUpperCase() || undefined;
+    if (appliedPromoCode && discountAmount === 0) {
+      const validation = validatePromoCode(appliedPromoCode, effectiveBasePrice, pkgDef.id);
+      if (validation.isValid) {
+        discountAmount = validation.discountAmountAED;
+      } else {
+        appliedPromoCode = undefined;
+      }
+    }
+
+    const checkoutChargesAED = options?.checkoutChargesAED ?? settings.defaultCheckoutChargeAED ?? 0;
+    const checkoutChargesLabel =
+      checkoutChargesAED > 0
+        ? (options?.checkoutChargesLabel || settings.defaultCheckoutChargeLabel || 'Checkout & Upgrade Fee')
+        : undefined;
+    const vatRatePercent = options?.vatRatePercent ?? settings.vatRatePercent ?? 5;
+
+    const computed = calculatePackageCheckoutBreakdown({
+      basePriceAED: effectiveBasePrice,
+      discountAmountAED: discountAmount,
+      checkoutChargesAED,
+      vatRatePercent,
+    });
+    const priceDifferenceAED = Math.round((computed.basePriceAED - previousBasePrice) * 100) / 100;
+
+    const carriedCredits =
+      options?.carryOverCredits && previousPkg.status === 'Active' ? previousPkg.remainingSessions : 0;
     const totalAllocatedCredits = baseSessionCount + carriedCredits;
 
     const startDate = formatDubaiDate(new Date());
     const expiryDate = calculateExpiryDate(startDate, effectiveValidityDays);
+    const nowIso = new Date().toISOString();
     const pkgId = `PKG-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
     const payRef = `PAY-${Math.floor(7000 + Math.random() * 9000)}`;
+    const changeId = `PCH-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const txRef =
+      options?.customStripeChargeId ||
+      `${resolvedChangeType.toLowerCase()}_${activationMode.toLowerCase()}_${Date.now()}`;
 
     if (activationMode === 'PAID') {
+      const supersededPendingPkgIds = new Set(
+        clientPackages
+          .filter((p) => p.clientId === clientId && p.status === 'Pending Payment')
+          .map((p) => p.id)
+      );
+
       const newPayment: PaymentRecord = {
         id: payRef,
         clientId,
         packageId: pkgId,
         packageName: pkgDef.name,
-        baseAmountAED: effectiveBasePrice,
-        vatAmountAED: vatAmount,
-        subtotalAED: effectiveBasePrice,
-        amountAED: totalAmount,
-        amountPaidAED: totalAmount,
+        baseAmountAED: computed.basePriceAED,
+        discountAmountAED: computed.discountAmountAED,
+        ...(appliedPromoCode ? { discountCode: appliedPromoCode } : {}),
+        checkoutChargesAED: computed.checkoutChargesAED,
+        ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+        subtotalAED: computed.taxableSubtotalAED,
+        vatRatePercent: computed.vatRatePercent,
+        vatAmountAED: computed.vatAmountAED,
+        amountAED: computed.totalAmountAED,
+        amountPaidAED: computed.totalAmountAED,
         outstandingBalanceAED: 0,
         paymentDate: startDate,
+        paidAt: nowIso,
         paymentMethod,
-        transactionReference: `switch_paid_${Date.now()}`,
+        transactionReference: txRef,
+        ...(options?.customStripeChargeId ? { stripePaymentIntentId: options.customStripeChargeId } : {}),
         status: 'Paid',
-        createdAt: new Date().toISOString(),
+        allotmentType: resolvedChangeType,
+        packageChangeId: changeId,
+        ...(options?.notes ? { notes: options.notes } : {}),
+        createdAt: nowIso,
       };
+
+      let subRef: string | undefined;
+      if (options?.isRecurring && options?.recurringConsent) {
+        subRef = `SUB-${Math.floor(4000 + Math.random() * 9000)}`;
+        const defaultSavedCard =
+          savedCards.find((c) => c.clientId === clientId && c.isDefault) ||
+          savedCards.find((c) => c.clientId === clientId);
+        const candidateCustomerId =
+          options.stripeCustomerId || client.stripeCustomerId || defaultSavedCard?.stripeCustomerId || '';
+
+        setSubscriptions((prev) => {
+          const updated = prev.map((s) => {
+            if (s.clientId === clientId && s.status !== 'Cancelled') {
+              updateDocument('subscriptions', s.id, { status: 'Cancelled' as const });
+              return { ...s, status: 'Cancelled' as const };
+            }
+            return s;
+          });
+          const newSub: SubscriptionRecord = {
+            id: subRef!,
+            clientId,
+            packageDefinitionId: pkgDef.id,
+            packageName: pkgDef.name,
+            amountAED: computed.totalAmountAED,
+            cardBrand: options.cardDetails?.brand || defaultSavedCard?.brand || 'Visa',
+            last4Digits: options.cardDetails?.last4 || defaultSavedCard?.last4 || '••••',
+            startDate,
+            nextPaymentDate: expiryDate,
+            lastPaymentDate: startDate,
+            status: 'Active',
+            stripeCustomerId: candidateCustomerId,
+            stripeSubscriptionId: `sub_stripe_${Date.now()}`,
+            authorizationConsentGiven: true,
+            createdAt: nowIso,
+          };
+          setDocument('subscriptions', newSub.id, newSub);
+          return [newSub, ...updated];
+        });
+      } else {
+        // Keep existing active subscription in sync with upgraded/downgraded plan & recurring amount
+        const activeSub = subscriptions.find((s) => s.clientId === clientId && s.status === 'Active');
+        if (activeSub) {
+          subRef = activeSub.id;
+          const subPatch: Partial<SubscriptionRecord> = {
+            packageDefinitionId: pkgDef.id,
+            packageName: pkgDef.name,
+            amountAED: computed.totalAmountAED,
+            nextPaymentDate: expiryDate,
+            lastPaymentDate: startDate,
+          };
+          setSubscriptions((prev) => prev.map((s) => (s.id === activeSub.id ? { ...s, ...subPatch } : s)));
+          updateDocument('subscriptions', activeSub.id, subPatch);
+        }
+      }
 
       const newClientPackage: ClientPackage = {
         id: pkgId,
         clientId,
         packageDefinitionId: pkgDef.id,
         packageName: pkgDef.name,
-        basePriceAED: effectiveBasePrice,
-        vatAmountAED: vatAmount,
-        packagePriceAED: totalAmount,
+        basePriceAED: computed.basePriceAED,
+        ...(appliedPromoCode ? { discountCode: appliedPromoCode } : {}),
+        discountAmountAED: computed.discountAmountAED,
+        checkoutChargesAED: computed.checkoutChargesAED,
+        ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+        vatRatePercent: computed.vatRatePercent,
+        vatAmountAED: computed.vatAmountAED,
+        packagePriceAED: computed.totalAmountAED,
+        allotmentType: resolvedChangeType,
+        previousPackageId: previousPkg.id,
+        carriedOverCredits: carriedCredits,
         totalSessions: totalAllocatedCredits,
         completedSessions: 0,
         refundedSessions: 0,
@@ -1953,10 +2821,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         expiryDate,
         status: 'Active',
         paymentReference: payRef,
-        purchasedAt: new Date().toISOString(),
+        ...(subRef ? { subscriptionReference: subRef } : {}),
+        purchasedAt: nowIso,
       };
 
-      // Supersede all existing active and pending packages in React state and Firestore
+      // Supersede prior Active/Pending packages
       setClientPackages((prev) => {
         const updated = prev.map((p) => {
           if (p.clientId === clientId && (p.status === 'Active' || p.status === 'Pending Payment')) {
@@ -1965,58 +2834,165 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
           return p;
         });
-        return [newClientPackage, ...updated];
+        return sortClientPackagesNewest([newClientPackage, ...updated]);
       });
-
-      setPayments((prev) => [newPayment, ...prev]);
-      setDocument('payments', newPayment.id, newPayment);
       setDocument('clientPackages', newClientPackage.id, newClientPackage);
 
-      // Create ledger transaction
+      // Mark any pending payments for superseded pending packages as Superseded, then prepend new Paid payment
+      const supersededPaymentIds = new Set<string>();
+      setPayments((prev) => {
+        const updated = prev.map((p) => {
+          if (
+            p.clientId === clientId &&
+            p.status === 'Pending' &&
+            (supersededPendingPkgIds.has(p.packageId) || p.id === previousPkg.paymentReference)
+          ) {
+            supersededPaymentIds.add(p.id);
+            updateDocument('payments', p.id, { status: 'Superseded' });
+            return { ...p, status: 'Superseded' as const };
+          }
+          return p;
+        });
+        return sortPaymentsNewest([newPayment, ...updated]);
+      });
+      setDocument('payments', newPayment.id, newPayment);
+
+      // CRITICAL LINK: Update client's activePackageId and sessionCreditsRemaining!
+      const clientPatch: Partial<Client> = {
+        activePackageId: pkgId,
+        sessionCreditsRemaining: totalAllocatedCredits,
+        ...(options?.stripeCustomerId ? { stripeCustomerId: options.stripeCustomerId } : {}),
+      };
+      setClients((prev) => prev.map((c) => (c.id === clientId ? { ...c, ...clientPatch } : c)));
+      updateDocument('clients', clientId, clientPatch);
+
+      if (appliedPromoCode && appliedPromoCode !== 'PACKAGE_DISCOUNT') {
+        incrementPromoCodeUsage(appliedPromoCode);
+      }
+
+      // Record Package Change History
+      const historyEntry: PackageChangeHistory = {
+        id: changeId,
+        clientId,
+        clientName: client.fullName,
+        changeType: resolvedChangeType,
+        fromPackageId: previousPkg.id,
+        fromPackageDefinitionId: previousPkg.packageDefinitionId,
+        fromPackageName: previousPkg.packageName,
+        fromSessionCount: previousPkg.totalSessions,
+        fromPriceAED: previousBasePrice,
+        toPackageId: pkgId,
+        toPackageDefinitionId: pkgDef.id,
+        toPackageName: pkgDef.name,
+        toSessionCount: baseSessionCount,
+        toPriceAED: computed.basePriceAED,
+        carriedOverCredits: carriedCredits,
+        allocatedCredits: totalAllocatedCredits,
+        basePriceAED: computed.basePriceAED,
+        ...(appliedPromoCode ? { discountCode: appliedPromoCode } : {}),
+        discountAmountAED: computed.discountAmountAED,
+        checkoutChargesAED: computed.checkoutChargesAED,
+        ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+        vatRatePercent: computed.vatRatePercent,
+        vatAmountAED: computed.vatAmountAED,
+        totalAmountAED: computed.totalAmountAED,
+        priceDifferenceAED,
+        paymentId: payRef,
+        paymentStatus: 'Paid',
+        paymentMethod,
+        ...(options?.notes ? { notes: options.notes } : {}),
+        performedByUserId: currentUser?.id || 'admin',
+        performedByName: currentUser?.name || 'Admin',
+        performedByRole: currentUser?.role || 'admin',
+        timestamp: nowIso,
+      };
+      setPackageChangeHistory((prev) => {
+        const synced = prev.map((h) => {
+          if (supersededPaymentIds.has(h.paymentId) && h.paymentStatus === 'Pending') {
+            updateDocument('packageChangeHistory', h.id, { paymentStatus: 'Superseded' });
+            return { ...h, paymentStatus: 'Superseded' as const };
+          }
+          return h;
+        });
+        return sortByTimestampDesc([historyEntry, ...synced]);
+      });
+      setDocument('packageChangeHistory', historyEntry.id, historyEntry);
+
+      // Ledger entry
       const newTxn: SessionTransaction = {
         id: `TXN-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         clientId,
         packageId: pkgId,
-        timestamp: new Date().toISOString(),
-        type: 'PURCHASE_ALLOCATION',
+        timestamp: nowIso,
+        type: resolvedChangeType === 'UPGRADE' ? 'PACKAGE_UPGRADE' : 'PACKAGE_DOWNGRADE',
         creditChange: totalAllocatedCredits,
-        previousBalance: existingActivePkg ? existingActivePkg.remainingSessions : 0,
+        previousBalance: previousPkg.status === 'Active' ? previousPkg.remainingSessions : 0,
         newBalance: totalAllocatedCredits,
-        reason: `Admin switched plan to ${pkgDef.name}${carriedCredits > 0 ? ` (carried ${carriedCredits} credits from previous plan)` : ''}`,
+        reason: `${resolvedChangeType === 'UPGRADE' ? 'Upgraded' : 'Downgraded'} plan from ${previousPkg.packageName} to ${pkgDef.name}${carriedCredits > 0 ? ` (carried ${carriedCredits} credits)` : ''}. Total Paid: AED ${computed.totalAmountAED}.`,
         responsibleUserId: currentUser?.id || 'admin',
-        responsibleRole: 'admin',
+        responsibleRole: currentUser?.role || 'admin',
       };
       setTransactions((prev) => [newTxn, ...prev]);
       setDocument('transactions', newTxn.id, newTxn);
 
+      const clientUser = users.find((u) => u.associatedId === clientId || u.email.toLowerCase() === client.email.toLowerCase());
+      if (clientUser) {
+        const notif: NotificationItem = {
+          id: `NOTIF-${Date.now()}`,
+          userId: clientUser.id,
+          title: `Package ${resolvedChangeType === 'UPGRADE' ? 'Upgraded' : 'Downgraded'}: ${pkgDef.name}`,
+          message: `Your plan moved from ${previousPkg.packageName} to ${pkgDef.name} (${totalAllocatedCredits} active credits). Payment ${payRef} of AED ${computed.totalAmountAED} settled.`,
+          type: 'payment',
+          read: false,
+          timestamp: nowIso,
+        };
+        setNotifications((prev) => [notif, ...prev]);
+        setDocument('notifications', notif.id, notif);
+      }
+
       logAudit(
-        'SWITCH_CLIENT_PLAN',
-        `Switched plan for ${client.fullName} (${clientId}) to ${pkgDef.name} (Base AED ${effectiveBasePrice} + 5% VAT AED ${vatAmount} = Total AED ${totalAmount}). ${totalAllocatedCredits} active sessions ready.`
+        resolvedChangeType === 'UPGRADE' ? 'PACKAGE_UPGRADED' : 'PACKAGE_DOWNGRADED',
+        `${resolvedChangeType} for ${client.fullName} (${clientId}): ${previousPkg.packageName} -> ${pkgDef.name} (Base AED ${computed.basePriceAED} + Charges AED ${computed.checkoutChargesAED} + ${computed.vatRatePercent}% VAT AED ${computed.vatAmountAED} = Total AED ${computed.totalAmountAED}). Payment ${payRef}.`
       );
 
       return {
         success: true,
-        message: `Plan successfully switched to ${pkgDef.name}! ${totalAllocatedCredits} sessions allocated to ${client.fullName}.`,
+        changeType: resolvedChangeType,
+        message: `Package ${resolvedChangeType === 'UPGRADE' ? 'upgraded' : 'downgraded'} to ${pkgDef.name}! ${totalAllocatedCredits} sessions active and Payment ${payRef} recorded.`,
         packageId: pkgId,
       };
     } else {
-      // Due invoice mode
+      // DUE INVOICE MODE
+      const supersededPendingPkgIds = new Set(
+        clientPackages
+          .filter((p) => p.clientId === clientId && p.status === 'Pending Payment')
+          .map((p) => p.id)
+      );
+
       const newPayment: PaymentRecord = {
         id: payRef,
         clientId,
         packageId: pkgId,
         packageName: pkgDef.name,
-        baseAmountAED: effectiveBasePrice,
-        vatAmountAED: vatAmount,
-        subtotalAED: effectiveBasePrice,
-        amountAED: totalAmount,
+        baseAmountAED: computed.basePriceAED,
+        discountAmountAED: computed.discountAmountAED,
+        ...(appliedPromoCode ? { discountCode: appliedPromoCode } : {}),
+        checkoutChargesAED: computed.checkoutChargesAED,
+        ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+        subtotalAED: computed.taxableSubtotalAED,
+        vatRatePercent: computed.vatRatePercent,
+        vatAmountAED: computed.vatAmountAED,
+        amountAED: computed.totalAmountAED,
         amountPaidAED: 0,
-        outstandingBalanceAED: totalAmount,
+        outstandingBalanceAED: computed.totalAmountAED,
         paymentDate: startDate,
         paymentMethod: 'Card',
-        transactionReference: `invoice_switch_${Date.now()}`,
+        transactionReference: txRef,
         status: 'Pending',
-        createdAt: new Date().toISOString(),
+        allotmentType: resolvedChangeType,
+        packageChangeId: changeId,
+        ...(options?.notes ? { notes: options.notes } : {}),
+        createdAt: nowIso,
       };
 
       const newClientPackage: ClientPackage = {
@@ -2024,9 +3000,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         clientId,
         packageDefinitionId: pkgDef.id,
         packageName: pkgDef.name,
-        basePriceAED: effectiveBasePrice,
-        vatAmountAED: vatAmount,
-        packagePriceAED: totalAmount,
+        basePriceAED: computed.basePriceAED,
+        ...(appliedPromoCode ? { discountCode: appliedPromoCode } : {}),
+        discountAmountAED: computed.discountAmountAED,
+        checkoutChargesAED: computed.checkoutChargesAED,
+        ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+        vatRatePercent: computed.vatRatePercent,
+        vatAmountAED: computed.vatAmountAED,
+        packagePriceAED: computed.totalAmountAED,
+        allotmentType: resolvedChangeType,
+        previousPackageId: previousPkg.id,
+        carriedOverCredits: carriedCredits,
         totalSessions: totalAllocatedCredits,
         completedSessions: 0,
         refundedSessions: 0,
@@ -2038,10 +3022,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         expiryDate,
         status: 'Pending Payment',
         paymentReference: payRef,
-        purchasedAt: new Date().toISOString(),
+        purchasedAt: nowIso,
       };
 
-      // Supersede previous pending packages
       setClientPackages((prev) => {
         const updated = prev.map((p) => {
           if (p.clientId === clientId && p.status === 'Pending Payment') {
@@ -2050,19 +3033,302 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
           return p;
         });
-        return [newClientPackage, ...updated];
+        return sortClientPackagesNewest([newClientPackage, ...updated]);
       });
-
-      setPayments((prev) => [newPayment, ...prev]);
-      setDocument('payments', newPayment.id, newPayment);
       setDocument('clientPackages', newClientPackage.id, newClientPackage);
+
+      const supersededPaymentIds = new Set<string>();
+      setPayments((prev) => {
+        const updated = prev.map((p) => {
+          if (p.clientId === clientId && p.status === 'Pending' && supersededPendingPkgIds.has(p.packageId)) {
+            supersededPaymentIds.add(p.id);
+            updateDocument('payments', p.id, { status: 'Superseded' });
+            return { ...p, status: 'Superseded' as const };
+          }
+          return p;
+        });
+        return sortPaymentsNewest([newPayment, ...updated]);
+      });
+      setDocument('payments', newPayment.id, newPayment);
+
+      const historyEntry: PackageChangeHistory = {
+        id: changeId,
+        clientId,
+        clientName: client.fullName,
+        changeType: resolvedChangeType,
+        fromPackageId: previousPkg.id,
+        fromPackageDefinitionId: previousPkg.packageDefinitionId,
+        fromPackageName: previousPkg.packageName,
+        fromSessionCount: previousPkg.totalSessions,
+        fromPriceAED: previousBasePrice,
+        toPackageId: pkgId,
+        toPackageDefinitionId: pkgDef.id,
+        toPackageName: pkgDef.name,
+        toSessionCount: baseSessionCount,
+        toPriceAED: computed.basePriceAED,
+        carriedOverCredits: carriedCredits,
+        allocatedCredits: totalAllocatedCredits,
+        basePriceAED: computed.basePriceAED,
+        ...(appliedPromoCode ? { discountCode: appliedPromoCode } : {}),
+        discountAmountAED: computed.discountAmountAED,
+        checkoutChargesAED: computed.checkoutChargesAED,
+        ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+        vatRatePercent: computed.vatRatePercent,
+        vatAmountAED: computed.vatAmountAED,
+        totalAmountAED: computed.totalAmountAED,
+        priceDifferenceAED,
+        paymentId: payRef,
+        paymentStatus: 'Pending',
+        paymentMethod: 'Card',
+        ...(options?.notes ? { notes: options.notes } : {}),
+        performedByUserId: currentUser?.id || 'admin',
+        performedByName: currentUser?.name || 'Admin',
+        performedByRole: currentUser?.role || 'admin',
+        timestamp: nowIso,
+      };
+      setPackageChangeHistory((prev) => {
+        const synced = prev.map((h) => {
+          if (supersededPaymentIds.has(h.paymentId) && h.paymentStatus === 'Pending') {
+            updateDocument('packageChangeHistory', h.id, { paymentStatus: 'Superseded' });
+            return { ...h, paymentStatus: 'Superseded' as const };
+          }
+          return h;
+        });
+        return sortByTimestampDesc([historyEntry, ...synced]);
+      });
+      setDocument('packageChangeHistory', historyEntry.id, historyEntry);
+
+      const clientUser = users.find((u) => u.associatedId === clientId || u.email.toLowerCase() === client.email.toLowerCase());
+      if (clientUser) {
+        const notif: NotificationItem = {
+          id: `NOTIF-${Date.now()}`,
+          userId: clientUser.id,
+          title: `Plan ${resolvedChangeType === 'UPGRADE' ? 'Upgrade' : 'Downgrade'} Invoice Due: ${pkgDef.name}`,
+          message: `Admin prepared a plan ${resolvedChangeType.toLowerCase()} to ${pkgDef.name} (Total Due AED ${computed.totalAmountAED} incl. VAT & checkout charges). Pay via your Client Portal to activate.`,
+          type: 'payment',
+          read: false,
+          timestamp: nowIso,
+        };
+        setNotifications((prev) => [notif, ...prev]);
+        setDocument('notifications', notif.id, notif);
+      }
+
+      logAudit(
+        resolvedChangeType === 'UPGRADE' ? 'CREATE_UPGRADE_INVOICE' : 'CREATE_DOWNGRADE_INVOICE',
+        `Created ${resolvedChangeType} due invoice ${payRef} for ${client.fullName}: ${previousPkg.packageName} -> ${pkgDef.name} (Total Due AED ${computed.totalAmountAED}).`
+      );
 
       return {
         success: true,
-        message: `Switch invoice created for ${client.fullName}! Payment request for ${pkgDef.name} (AED ${totalAmount} incl. VAT) sent.`,
+        changeType: resolvedChangeType,
+        message: `${resolvedChangeType === 'UPGRADE' ? 'Upgrade' : 'Downgrade'} invoice created for ${client.fullName}! Payment ${payRef} for ${pkgDef.name} (AED ${computed.totalAmountAED}) is Pending.`,
         packageId: pkgId,
       };
     }
+  };
+
+  // Backward-compatible alias delegating to upgradeOrDowngradePackage
+  const switchClientPackage = upgradeOrDowngradePackage;
+
+  // Admin collects/settles a Pending Payment record and activates the linked ClientPackage + Credits + History
+  const settlePendingPaymentByAdmin = (
+    paymentId: string,
+    paymentMethod: 'Card' | 'Cash' | 'Bank Transfer' | 'Stripe',
+    options?: {
+      transactionReference?: string;
+      checkoutChargesAED?: number;
+      checkoutChargesLabel?: string;
+      vatRatePercent?: number;
+      notes?: string;
+    }
+  ): { success: boolean; message: string } => {
+    const pay = payments.find((p) => p.id === paymentId);
+    if (!pay) {
+      return { success: false, message: 'Payment record not found.' };
+    }
+    if (pay.status === 'Paid') {
+      return { success: false, message: `Payment ${paymentId} is already Paid.` };
+    }
+
+    const client = clients.find((c) => c.id === pay.clientId);
+    if (!client) {
+      return { success: false, message: 'Associated client record not found.' };
+    }
+
+    const linkedPkg = clientPackages.find(
+      (pk) => pk.id === pay.packageId || pk.paymentReference === pay.id
+    );
+    const pkgDef = packageDefinitions.find((d) => d.id === linkedPkg?.packageDefinitionId);
+
+    const baseAmt = pay.baseAmountAED ?? linkedPkg?.basePriceAED ?? pay.amountAED;
+    const discountAmt = pay.discountAmountAED ?? linkedPkg?.discountAmountAED ?? 0;
+    const chargesAmt = options?.checkoutChargesAED ?? pay.checkoutChargesAED ?? linkedPkg?.checkoutChargesAED ?? 0;
+    const chargesLabel =
+      chargesAmt > 0
+        ? (options?.checkoutChargesLabel || pay.checkoutChargesLabel || linkedPkg?.checkoutChargesLabel || settings.defaultCheckoutChargeLabel || 'Checkout Fee')
+        : undefined;
+    const vatPct = options?.vatRatePercent ?? pay.vatRatePercent ?? linkedPkg?.vatRatePercent ?? settings.vatRatePercent ?? 5;
+
+    const computed = calculatePackageCheckoutBreakdown({
+      basePriceAED: baseAmt,
+      discountAmountAED: discountAmt,
+      checkoutChargesAED: chargesAmt,
+      vatRatePercent: vatPct,
+    });
+
+    const nowIso = new Date().toISOString();
+    const startDate = formatDubaiDate(new Date());
+    const validityDays = pkgDef?.validityDays || settings.defaultPackageValidityDays || 30;
+    const expiryDate = calculateExpiryDate(startDate, validityDays);
+    const txRef = options?.transactionReference?.trim() || `admin_settled_${paymentMethod.toLowerCase().replace(/\s+/g, '_')}_${Date.now()}`;
+
+    const updatedPayment: PaymentRecord = {
+      ...pay,
+      baseAmountAED: computed.basePriceAED,
+      discountAmountAED: computed.discountAmountAED,
+      checkoutChargesAED: computed.checkoutChargesAED,
+      ...(chargesLabel ? { checkoutChargesLabel: chargesLabel } : {}),
+      subtotalAED: computed.taxableSubtotalAED,
+      vatRatePercent: computed.vatRatePercent,
+      vatAmountAED: computed.vatAmountAED,
+      amountAED: computed.totalAmountAED,
+      amountPaidAED: computed.totalAmountAED,
+      outstandingBalanceAED: 0,
+      paymentDate: startDate,
+      paidAt: nowIso,
+      paymentMethod,
+      transactionReference: txRef,
+      status: 'Paid',
+      ...(options?.notes ? { notes: options.notes } : {}),
+    };
+    setPayments((prev) => sortPaymentsNewest(prev.map((p) => (p.id === paymentId ? updatedPayment : p))));
+    setDocument('payments', paymentId, updatedPayment);
+
+    if (linkedPkg) {
+      const activatedSessions = linkedPkg.totalSessions;
+      setClientPackages((prev) =>
+        sortClientPackagesNewest(
+          prev.map((pk) => {
+            if (pk.id === linkedPkg.id) {
+              const updatedPkg: ClientPackage = {
+                ...pk,
+                basePriceAED: computed.basePriceAED,
+                discountAmountAED: computed.discountAmountAED,
+                checkoutChargesAED: computed.checkoutChargesAED,
+                ...(chargesLabel ? { checkoutChargesLabel: chargesLabel } : {}),
+                vatRatePercent: computed.vatRatePercent,
+                vatAmountAED: computed.vatAmountAED,
+                packagePriceAED: computed.totalAmountAED,
+                remainingSessions: activatedSessions,
+                startDate,
+                expiryDate,
+                status: 'Active',
+                purchasedAt: nowIso,
+              };
+              setDocument('clientPackages', pk.id, updatedPkg);
+              return updatedPkg;
+            }
+            if (pk.clientId === client.id && pk.status === 'Active') {
+              const nextSt = (pk.remainingSessions === 0 ? 'Completed' : 'Superseded') as ClientPackageStatus;
+              updateDocument('clientPackages', pk.id, { status: nextSt });
+              return { ...pk, status: nextSt };
+            }
+            return pk;
+          })
+        )
+      );
+
+      setClients((prev) =>
+        prev.map((c) =>
+          c.id === client.id ? { ...c, activePackageId: linkedPkg.id, sessionCreditsRemaining: activatedSessions } : c
+        )
+      );
+      updateDocument('clients', client.id, {
+        activePackageId: linkedPkg.id,
+        sessionCreditsRemaining: activatedSessions,
+      });
+
+      const activeSub = subscriptions.find((s) => s.clientId === client.id && s.status === 'Active');
+      if (activeSub) {
+        const subPatch: Partial<SubscriptionRecord> = {
+          packageDefinitionId: linkedPkg.packageDefinitionId,
+          packageName: linkedPkg.packageName,
+          amountAED: computed.totalAmountAED,
+          nextPaymentDate: expiryDate,
+          lastPaymentDate: startDate,
+        };
+        setSubscriptions((prev) => prev.map((s) => (s.id === activeSub.id ? { ...s, ...subPatch } : s)));
+        updateDocument('subscriptions', activeSub.id, subPatch);
+      }
+
+      const txnType: SessionTransaction['type'] =
+        linkedPkg.allotmentType === 'UPGRADE'
+          ? 'PACKAGE_UPGRADE'
+          : linkedPkg.allotmentType === 'DOWNGRADE'
+          ? 'PACKAGE_DOWNGRADE'
+          : 'PURCHASE_ALLOCATION';
+
+      const newTxn: SessionTransaction = {
+        id: `TXN-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        clientId: client.id,
+        packageId: linkedPkg.id,
+        timestamp: nowIso,
+        type: txnType,
+        creditChange: activatedSessions,
+        previousBalance: 0,
+        newBalance: activatedSessions,
+        reason: `Admin settled pending payment ${paymentId} via ${paymentMethod} (Total AED ${computed.totalAmountAED}). Activated ${linkedPkg.packageName} until ${expiryDate}.`,
+        responsibleUserId: currentUser?.id || 'admin',
+        responsibleRole: currentUser?.role || 'admin',
+      };
+      setTransactions((prev) => [newTxn, ...prev]);
+      setDocument('transactions', newTxn.id, newTxn);
+    }
+
+    // Sync matching PackageChangeHistory record
+    setPackageChangeHistory((prev) =>
+      prev.map((h) => {
+        if (h.paymentId === paymentId || (pay.packageChangeId && h.id === pay.packageChangeId)) {
+          const histPatch: Partial<PackageChangeHistory> = {
+            paymentStatus: 'Paid',
+            paymentMethod,
+            checkoutChargesAED: computed.checkoutChargesAED,
+            ...(chargesLabel ? { checkoutChargesLabel: chargesLabel } : {}),
+            vatRatePercent: computed.vatRatePercent,
+            vatAmountAED: computed.vatAmountAED,
+            totalAmountAED: computed.totalAmountAED,
+          };
+          updateDocument('packageChangeHistory', h.id, histPatch);
+          return { ...h, ...histPatch };
+        }
+        return h;
+      })
+    );
+
+    const clientUser = users.find((u) => u.associatedId === client.id || u.email.toLowerCase() === client.email.toLowerCase());
+    if (clientUser) {
+      const notif: NotificationItem = {
+        id: `NOTIF-${Date.now()}`,
+        userId: clientUser.id,
+        title: `Payment Collected & Plan Activated: ${pay.packageName}`,
+        message: `Admin confirmed your ${paymentMethod} payment (${paymentId}) of AED ${computed.totalAmountAED}. Your ${pay.packageName} is now Active until ${expiryDate}.`,
+        type: 'payment',
+        read: false,
+        timestamp: nowIso,
+      };
+      setNotifications((prev) => [notif, ...prev]);
+      setDocument('notifications', notif.id, notif);
+    }
+
+    logAudit(
+      'ADMIN_SETTLE_PAYMENT',
+      `Settled pending payment ${paymentId} via ${paymentMethod} for ${client.fullName} (AED ${computed.totalAmountAED}). Package ${pay.packageId} activated.`
+    );
+
+    return {
+      success: true,
+      message: `Payment ${paymentId} marked Paid (${formatAEDLabel(computed.totalAmountAED)}) via ${paymentMethod} & package activated!`,
+    };
   };
 
   // Client Progress & Body Metrics Logger
@@ -2085,14 +3351,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true, message: 'Metric successfully logged and saved to server!' };
   };
 
-  // Pay and Activate Package by Client via Card
+  // Pay and Activate Package by Client via Card (Syncs checkout charges, VAT, promo discount, payments, credits, subscriptions & history)
   const payAndActivatePackage = (
     packageId: string,
     cardDetails: { cardHolder: string; brand: string; last4: string; expiryMonth: string; expiryYear: string; isDefault?: boolean },
     customStripeChargeId?: string,
     stripeCustomerId?: string,
     stripeToken?: string,
-    saveCard = true
+    saveCard = true,
+    billingOverrides?: {
+      discountCode?: string;
+      discountAmountAED?: number;
+      checkoutChargesAED?: number;
+      checkoutChargesLabel?: string;
+      vatRatePercent?: number;
+      subtotalAED?: number;
+      vatAmountAED?: number;
+      totalAmountAED?: number;
+    }
   ) => {
     const pkg = clientPackages.find((p) => p.id === packageId);
     if (!pkg) {
@@ -2106,6 +3382,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const pkgDef = packageDefinitions.find((p) => p.id === pkg.packageDefinitionId);
     const startDate = formatDubaiDate(new Date());
+    const nowIso = new Date().toISOString();
     const expiryDate = calculateExpiryDate(startDate, pkgDef?.validityDays || 30);
 
     const existingCard = savedCards.find(
@@ -2121,7 +3398,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       (client.stripeCustomerId && !client.stripeCustomerId.startsWith(`cus_${client.id}`) ? client.stripeCustomerId : '') ||
       '';
 
-    // Save or merge card only when requested (prevents tokenless duplicates)
     if (saveCard) {
       addSavedCard(client.id, {
         cardHolder: cardDetails.cardHolder || client.fullName,
@@ -2135,23 +3411,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     }
 
+    const baseAmt = pkg.basePriceAED ?? Math.round((pkg.packagePriceAED / 1.05) * 100) / 100;
+    const discountAmt = billingOverrides?.discountAmountAED ?? pkg.discountAmountAED ?? 0;
+    const discountCode = billingOverrides?.discountCode ?? pkg.discountCode;
+    const checkoutChargesAmt = billingOverrides?.checkoutChargesAED ?? pkg.checkoutChargesAED ?? 0;
+    const checkoutChargesLabel =
+      checkoutChargesAmt > 0
+        ? (billingOverrides?.checkoutChargesLabel || pkg.checkoutChargesLabel || settings.defaultCheckoutChargeLabel || 'Checkout Fee')
+        : undefined;
+    const vatPct = billingOverrides?.vatRatePercent ?? pkg.vatRatePercent ?? settings.vatRatePercent ?? 5;
+    const computed = calculatePackageCheckoutBreakdown({
+      basePriceAED: baseAmt,
+      discountAmountAED: discountAmt,
+      checkoutChargesAED: checkoutChargesAmt,
+      vatRatePercent: vatPct,
+    });
+    const finalVatAmt = billingOverrides?.vatAmountAED ?? computed.vatAmountAED;
+    const finalTotalAmt = billingOverrides?.totalAmountAED ?? computed.totalAmountAED;
+    const finalSubtotalAmt = billingOverrides?.subtotalAED ?? computed.taxableSubtotalAED;
+
     // Update or create Payment Record (prepend newest-first)
     const txReference = customStripeChargeId || `tx_card_${Date.now()}_${cardDetails.last4}`;
     let updatedExistingPayment = false;
+    let resolvedPayId = pkg.paymentReference || '';
     setPayments((prev) => {
       const next = prev.map((p) => {
         if (p.packageId === packageId || (pkg.paymentReference && p.id === pkg.paymentReference)) {
           updatedExistingPayment = true;
+          resolvedPayId = p.id;
           const updatedPay: PaymentRecord = {
             ...p,
+            baseAmountAED: computed.basePriceAED,
+            discountAmountAED: computed.discountAmountAED,
+            ...(discountCode ? { discountCode } : {}),
+            checkoutChargesAED: computed.checkoutChargesAED,
+            ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+            subtotalAED: finalSubtotalAmt,
+            vatRatePercent: computed.vatRatePercent,
+            vatAmountAED: finalVatAmt,
+            amountAED: finalTotalAmt,
             status: 'Paid',
             paymentMethod: 'Stripe',
-            amountPaidAED: p.amountAED,
+            amountPaidAED: finalTotalAmt,
             outstandingBalanceAED: 0,
             paymentDate: startDate,
+            paidAt: nowIso,
             transactionReference: txReference,
             stripePaymentIntentId: customStripeChargeId || txReference,
-            createdAt: new Date().toISOString(),
+            createdAt: nowIso,
           };
           setDocument('payments', p.id, updatedPay);
           return updatedPay;
@@ -2160,30 +3467,41 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       if (!updatedExistingPayment) {
         const payId = pkg.paymentReference || `PAY-${Math.floor(7000 + Math.random() * 9000)}`;
-        const baseAmt = pkg.basePriceAED || Math.round((pkg.packagePriceAED / 1.05) * 100) / 100;
-        const vatAmt = pkg.vatAmountAED ?? Math.round((pkg.packagePriceAED - baseAmt) * 100) / 100;
+        resolvedPayId = payId;
         const createdPay: PaymentRecord = {
           id: payId,
           clientId: client.id,
           packageId,
           packageName: pkg.packageName,
-          baseAmountAED: baseAmt,
-          vatAmountAED: vatAmt,
-          amountAED: pkg.packagePriceAED,
-          amountPaidAED: pkg.packagePriceAED,
+          baseAmountAED: computed.basePriceAED,
+          discountAmountAED: computed.discountAmountAED,
+          ...(discountCode ? { discountCode } : {}),
+          checkoutChargesAED: computed.checkoutChargesAED,
+          ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+          subtotalAED: finalSubtotalAmt,
+          vatRatePercent: computed.vatRatePercent,
+          vatAmountAED: finalVatAmt,
+          amountAED: finalTotalAmt,
+          amountPaidAED: finalTotalAmt,
           outstandingBalanceAED: 0,
           paymentDate: startDate,
+          paidAt: nowIso,
           paymentMethod: 'Stripe',
           transactionReference: txReference,
           stripePaymentIntentId: customStripeChargeId || txReference,
           status: 'Paid',
-          createdAt: new Date().toISOString(),
+          allotmentType: pkg.allotmentType || 'ALLOTMENT',
+          createdAt: nowIso,
         };
         setDocument('payments', createdPay.id, createdPay);
         return sortPaymentsNewest([createdPay, ...next]);
       }
       return sortPaymentsNewest(next);
     });
+
+    if (discountCode && discountCode !== 'PACKAGE_DISCOUNT') {
+      incrementPromoCodeUsage(discountCode);
+    }
 
     // Update Client Package to Active and set remaining sessions to totalSessions
     setClientPackages((prev) =>
@@ -2192,18 +3510,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (p.id === packageId) {
             const updatedPkg: ClientPackage = {
               ...p,
+              basePriceAED: computed.basePriceAED,
+              discountAmountAED: computed.discountAmountAED,
+              ...(discountCode ? { discountCode } : {}),
+              checkoutChargesAED: computed.checkoutChargesAED,
+              ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+              vatRatePercent: computed.vatRatePercent,
+              vatAmountAED: finalVatAmt,
+              packagePriceAED: finalTotalAmt,
               status: 'Active',
               startDate,
               expiryDate,
               remainingSessions: p.totalSessions,
-              purchasedAt: new Date().toISOString(),
+              purchasedAt: nowIso,
             };
             setDocument('clientPackages', p.id, updatedPkg);
             return updatedPkg;
           }
-          // Enforce strictly 1 Active package per client
           if (p.clientId === pkg.clientId && p.status === 'Active') {
-            const supersededStatus = (p.remainingSessions === 0 ? 'Completed' : 'Expired') as 'Completed' | 'Expired';
+            const supersededStatus = (p.remainingSessions === 0 ? 'Completed' : 'Superseded') as ClientPackageStatus;
             updateDocument('clientPackages', p.id, { status: supersededStatus });
             return {
               ...p,
@@ -2213,6 +3538,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return p;
         })
       )
+    );
+
+    // Sync matching PackageChangeHistory record
+    setPackageChangeHistory((prev) =>
+      prev.map((h) => {
+        if (h.toPackageId === packageId || (resolvedPayId && h.paymentId === resolvedPayId)) {
+          const histPatch: Partial<PackageChangeHistory> = {
+            paymentStatus: 'Paid',
+            paymentMethod: 'Stripe',
+            discountAmountAED: computed.discountAmountAED,
+            ...(discountCode ? { discountCode } : {}),
+            checkoutChargesAED: computed.checkoutChargesAED,
+            ...(checkoutChargesLabel ? { checkoutChargesLabel } : {}),
+            vatRatePercent: computed.vatRatePercent,
+            vatAmountAED: finalVatAmt,
+            totalAmountAED: finalTotalAmt,
+          };
+          updateDocument('packageChangeHistory', h.id, histPatch);
+          return { ...h, ...histPatch };
+        }
+        return h;
+      })
     );
 
     // Update Client record with activePackageId, sessionCreditsRemaining, and vaulted Stripe Customer ID
@@ -2226,7 +3573,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setClients((prev) => prev.map((c) => (c.id === client.id ? { ...c, ...clientPatch } : c)));
     updateDocument('clients', client.id, clientPatch);
 
-    // Create or update subscription record for automatic 30-day auto-pay deductions (cancel older ones in Firestore too)
+    // Create or update subscription record for automatic 30-day auto-pay deductions
     if (cardDetails.isDefault ?? true) {
       setSubscriptions((prev) => {
         const updatedSubs = prev.map((s) => {
@@ -2241,7 +3588,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           clientId: client.id,
           packageDefinitionId: pkg.packageDefinitionId,
           packageName: pkg.packageName,
-          amountAED: pkg.packagePriceAED,
+          amountAED: finalTotalAmt,
           cardBrand: cardDetails.brand || 'Visa',
           last4Digits: cardDetails.last4 || '••••',
           startDate,
@@ -2251,41 +3598,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           stripeCustomerId: resolvedCustomerId,
           stripeSubscriptionId: `sub_stripe_${Date.now()}`,
           authorizationConsentGiven: true,
-          createdAt: new Date().toISOString(),
+          createdAt: nowIso,
         };
         setDocument('subscriptions', newSub.id, newSub);
         return [newSub, ...updatedSubs];
       });
     }
 
-    // Add Session Transaction Ledger
+    const txnType: SessionTransaction['type'] =
+      pkg.allotmentType === 'UPGRADE'
+        ? 'PACKAGE_UPGRADE'
+        : pkg.allotmentType === 'DOWNGRADE'
+        ? 'PACKAGE_DOWNGRADE'
+        : 'PURCHASE_ALLOCATION';
+
     const newTxn: SessionTransaction = {
       id: `TXN-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
       clientId: client.id,
       packageId: pkg.id,
-      timestamp: new Date().toISOString(),
-      type: 'PURCHASE_ALLOCATION',
+      timestamp: nowIso,
+      type: txnType,
       creditChange: pkg.totalSessions,
       previousBalance: 0,
       newBalance: pkg.totalSessions,
-      reason: `Client payment collected via ${cardDetails.brand} ending in ${cardDetails.last4}. Plan activated with ${pkgDef?.validityDays || 30}-day validity until ${expiryDate}.`,
+      reason: `Client payment collected via ${cardDetails.brand} ending in ${cardDetails.last4} (Total AED ${finalTotalAmt}). Plan activated until ${expiryDate}.`,
       responsibleUserId: currentUser?.id || client.id,
       responsibleRole: currentUser?.role || 'client',
     };
     setTransactions((prev) => [newTxn, ...prev]);
     setDocument('transactions', newTxn.id, newTxn);
 
-    // Client notification
     const clientUser = users.find((u) => u.associatedId === client.id || u.email.toLowerCase() === client.email.toLowerCase());
     if (clientUser) {
       const notif: NotificationItem = {
         id: `NOTIF-${Date.now()}`,
         userId: clientUser.id,
         title: `Plan Activated: ${pkg.packageName}`,
-        message: `Payment of AED ${pkg.packagePriceAED} successful! ${pkg.totalSessions} sessions are now active and available for booking until ${expiryDate}.`,
+        message: `Payment of AED ${finalTotalAmt} successful! ${pkg.totalSessions} sessions are now active until ${expiryDate}.`,
         type: 'payment',
         read: false,
-        timestamp: new Date().toISOString(),
+        timestamp: nowIso,
       };
       setNotifications((prev) => [notif, ...prev]);
       setDocument('notifications', notif.id, notif);
@@ -2293,7 +3645,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     logAudit(
       'CLIENT_CARD_PAYMENT',
-      `Client ${client.fullName} paid AED ${pkg.packagePriceAED} via card ending in ${cardDetails.last4}. Package ${pkg.id} activated.`
+      `Client ${client.fullName} paid AED ${finalTotalAmt} via card ending in ${cardDetails.last4}. Package ${pkg.id} activated.`
     );
 
     return {
@@ -2301,6 +3653,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       message: `Payment successful! Package ${pkg.packageName} is now active with ${pkg.totalSessions} sessions.`,
     };
   };
+
+  function formatAEDLabel(val: number): string {
+    return `AED ${Math.round(val * 100) / 100}`;
+  }
 
   // Create Booking with validations
   const createBooking = (
@@ -3811,6 +5167,471 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   };
 
+  // Lead Management, Birthday Offers & WhatsApp Cloud API Dispatch (Admin CRM)
+  const addLead = (leadData: Omit<Lead, 'id' | 'createdAt' | 'updatedAt'>): Lead => {
+    const existingNums = leads
+      .map((l) => {
+        const match = /^WW-LD-(\d+)$/.exec(l.id);
+        return match ? parseInt(match[1], 10) : 0;
+      })
+      .filter((n) => !Number.isNaN(n));
+    let nextNum = Math.max(3000, ...existingNums) + 1;
+    let id = `WW-LD-${nextNum}`;
+    while (leads.some((l) => l.id === id)) {
+      nextNum += 1;
+      id = `WW-LD-${nextNum}`;
+    }
+
+    const nowIso = new Date().toISOString();
+    const newLead: Lead = {
+      ...leadData,
+      id,
+      fullName: leadData.fullName.trim(),
+      email: leadData.email ? leadData.email.trim().toLowerCase() : undefined,
+      whatsappNumber: leadData.whatsappNumber.trim(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    setLeads((prev) => [newLead, ...prev]);
+    setDocument('leads', newLead.id, newLead);
+    logAudit('CREATE_LEAD', `Admin added lead ${newLead.fullName} (${newLead.id}) from ${newLead.source}.`);
+    return newLead;
+  };
+
+  const updateLead = (id: string, updates: Partial<Lead>) => {
+    const nowIso = new Date().toISOString();
+    setLeads((prev) =>
+      prev.map((lead) => {
+        if (lead.id === id) {
+          const updated: Lead = {
+            ...lead,
+            ...updates,
+            ...(updates.fullName ? { fullName: updates.fullName.trim() } : {}),
+            ...(updates.email !== undefined ? { email: updates.email.trim().toLowerCase() } : {}),
+            ...(updates.whatsappNumber ? { whatsappNumber: updates.whatsappNumber.trim() } : {}),
+            updatedAt: nowIso,
+          };
+          updateDocument('leads', id, updated);
+          return updated;
+        }
+        return lead;
+      })
+    );
+    logAudit('UPDATE_LEAD', `Updated lead ${id}${updates.stage ? ` (stage: ${updates.stage})` : ''}.`);
+  };
+
+  const deleteLead = (id: string) => {
+    const target = leads.find((l) => l.id === id);
+    setLeads((prev) => prev.filter((l) => l.id !== id));
+    deleteDocument('leads', id);
+    if (target) {
+      logAudit('DELETE_LEAD', `Deleted lead ${target.fullName} (${id}).`);
+    }
+  };
+
+  const convertLeadToClient = (
+    leadId: string,
+    options: {
+      assignedTrainerId: string;
+      residentialAddress?: string;
+      email?: string;
+      password?: string;
+      dateOfBirth?: string;
+      gender?: Client['gender'];
+      initialAllotment?: {
+        packageDefId: string;
+        activationMode: 'PAID' | 'DUE';
+        paymentMethod?: 'Card' | 'Cash' | 'Bank Transfer' | 'Stripe';
+        promoCode?: string;
+        checkoutChargesAED?: number;
+        checkoutChargesLabel?: string;
+        vatRatePercent?: number;
+        notes?: string;
+      };
+    }
+  ): { success: boolean; message: string; client?: Client; packageId?: string } => {
+    const lead = leads.find((l) => l.id === leadId);
+    if (!lead) {
+      return { success: false, message: 'Lead record not found.' };
+    }
+    if (lead.convertedClientId) {
+      const existing = clients.find((c) => c.id === lead.convertedClientId);
+      if (existing) {
+        return {
+          success: false,
+          message: `Lead was already converted to client ${existing.fullName} (${existing.id}).`,
+        };
+      }
+    }
+
+    const emailToUse = (options.email || lead.email || `${lead.id.toLowerCase()}@client.waiterwalk.ae`).trim().toLowerCase();
+    const dobToUse = options.dateOfBirth || lead.dateOfBirth || '1990-01-01';
+    const trainerId = options.assignedTrainerId || lead.assignedTrainerId || trainers[0]?.id || '';
+    const nowIso = new Date().toISOString();
+
+    const newClient = addClient({
+      fullName: lead.fullName,
+      profilePhoto: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
+      dateOfBirth: dobToUse,
+      gender: options.gender || 'Prefer not to say',
+      email: emailToUse,
+      password: (options.password || '').trim() || 'Dubai2026!',
+      whatsappNumber: lead.whatsappNumber,
+      residentialAddress: options.residentialAddress?.trim() || lead.communityName || 'Dubai, UAE',
+      communityName: lead.communityName || 'Dubai',
+      emergencyContact: {
+        name: 'Primary Contact',
+        relationship: 'Family',
+        phone: lead.whatsappNumber,
+      },
+      additionalNotes: [lead.fitnessGoal, lead.notes].filter(Boolean).join(' • '),
+      assignedTrainerId: trainerId,
+      sourceLeadId: leadId,
+      convertedFromLeadAt: nowIso,
+    });
+
+    setLeads((prev) =>
+      prev.map((l) =>
+        l.id === leadId
+          ? {
+              ...l,
+              stage: 'Converted',
+              convertedClientId: newClient.id,
+              email: emailToUse,
+              dateOfBirth: dobToUse,
+              updatedAt: nowIso,
+            }
+          : l
+      )
+    );
+    updateDocument('leads', leadId, {
+      stage: 'Converted',
+      convertedClientId: newClient.id,
+      email: emailToUse,
+      dateOfBirth: dobToUse,
+      updatedAt: nowIso,
+    });
+
+    logAudit('CONVERT_LEAD_TO_CLIENT', `Converted lead ${lead.fullName} (${leadId}) into client ${newClient.id}.`);
+
+    // Optional atomic Initial Package Allotment immediately upon Lead conversion
+    let allocatedPackageId: string | undefined;
+    let allotmentMsg = '';
+    if (options.initialAllotment?.packageDefId) {
+      const allot = options.initialAllotment;
+      const pkgDef = packageDefinitions.find((p) => p.id === allot.packageDefId);
+      if (pkgDef) {
+        let discountAmt = 0;
+        let validCode: string | undefined;
+        if (allot.promoCode?.trim()) {
+          const check = validatePromoCode(allot.promoCode.trim().toUpperCase(), pkgDef.priceAED, pkgDef.id);
+          if (check.isValid) {
+            discountAmt = check.discountAmountAED;
+            validCode = allot.promoCode.trim().toUpperCase();
+          }
+        }
+        const vatPct = allot.vatRatePercent ?? settings.vatRatePercent ?? 5;
+        const chargesAmt = allot.checkoutChargesAED ?? settings.defaultCheckoutChargeAED ?? 0;
+
+        if (allot.activationMode === 'PAID') {
+          const allotRes = purchasePackage(
+            newClient.id,
+            pkgDef.id,
+            allot.paymentMethod || 'Card',
+            false,
+            undefined,
+            false,
+            undefined,
+            {
+              discountCode: validCode,
+              discountAmountAED: discountAmt,
+              checkoutChargesAED: chargesAmt,
+              checkoutChargesLabel: allot.checkoutChargesLabel,
+              vatRatePercent: vatPct,
+              allotmentType: 'ALLOTMENT',
+              sourceLeadId: leadId,
+              notes: allot.notes,
+            },
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            newClient
+          );
+          if (allotRes.success) {
+            if (validCode) incrementPromoCodeUsage(validCode);
+            allocatedPackageId = allotRes.packageId;
+            allotmentMsg = ` ${allotRes.message}`;
+          }
+        } else {
+          const dueRes = createDuePackage(
+            newClient.id,
+            pkgDef.id,
+            {
+              sourceLeadId: leadId,
+              notes: allot.notes,
+              discountInfo: {
+                discountCode: validCode,
+                discountAmountAED: discountAmt,
+                checkoutChargesAED: chargesAmt,
+                checkoutChargesLabel: allot.checkoutChargesLabel,
+                vatRatePercent: vatPct,
+              },
+            },
+            newClient
+          );
+          if (dueRes.success) {
+            allocatedPackageId = dueRes.packageId;
+            allotmentMsg = ` ${dueRes.message}`;
+          }
+        }
+      }
+    }
+
+    return {
+      success: true,
+      message: `Converted ${lead.fullName} into client ${newClient.id}!${allotmentMsg}`,
+      client: newClient,
+      packageId: allocatedPackageId,
+    };
+  };
+
+  const ensureBirthdayMonthPromoCode = (
+    recipientType: 'lead' | 'client',
+    recipientId: string,
+    recipientName: string
+  ): PromoCode => {
+    const monthInfo = getCurrentDubaiMonthInfo();
+    const discountPct = Math.max(1, Math.min(90, Number(settings.birthdayOfferDiscountPercent || 15)));
+    const suffix = recipientId.replace(/[^A-Za-z0-9]/g, '').slice(-4).toUpperCase() || 'VIP';
+    const expectedCode = `BDAY${String(monthInfo.month).padStart(2, '0')}-${suffix}`.toUpperCase();
+
+    const existing = promoCodes.find(
+      (p) =>
+        p.code.toUpperCase() === expectedCode &&
+        p.validUntil >= formatDubaiDate(new Date()) &&
+        p.status === 'Active'
+    );
+    if (existing) {
+      return existing;
+    }
+
+    const newPromo = addPromoCode({
+      code: expectedCode,
+      description: `Birthday Month Offer (${monthInfo.monthName} ${monthInfo.year}) for ${recipientName} (${recipientType.toUpperCase()} ${recipientId})`,
+      discountType: 'percentage',
+      discountValue: discountPct,
+      validFrom: monthInfo.firstDay,
+      validUntil: monthInfo.lastDay,
+      maxUses: 1,
+      status: 'Active',
+    });
+
+    return newPromo;
+  };
+
+  const applyBirthdayAndContactTracking = (params: {
+    recipientType: 'lead' | 'client';
+    recipientId: string;
+    recipientName: string;
+    category: WhatsAppMessageCategory;
+    messageText: string;
+    promoCode?: string;
+    waUrl?: string;
+  }) => {
+    const nowIso = new Date().toISOString();
+    const { year: currentYear } = getCurrentDubaiYMD();
+
+    if (params.recipientType === 'lead') {
+      const updates: Partial<Lead> = {
+        lastContactedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      if (params.category === 'birthday_wish') {
+        updates.lastBirthdayWishYear = currentYear;
+      }
+      if (params.category === 'birthday_month_offer') {
+        updates.lastBirthdayOfferYear = currentYear;
+        if (params.promoCode) updates.birthdayPromoCode = params.promoCode;
+      }
+      setLeads((prev) =>
+        prev.map((l) => (l.id === params.recipientId ? { ...l, ...updates } : l))
+      );
+      updateDocument('leads', params.recipientId, updates);
+    } else {
+      const updates: Partial<Client> = {};
+      if (params.category === 'birthday_wish') {
+        updates.lastBirthdayWishYear = currentYear;
+      }
+      if (params.category === 'birthday_month_offer') {
+        updates.lastBirthdayOfferYear = currentYear;
+        if (params.promoCode) updates.birthdayPromoCode = params.promoCode;
+      }
+      if (Object.keys(updates).length > 0) {
+        setClients((prev) =>
+          prev.map((c) => (c.id === params.recipientId ? { ...c, ...updates } : c))
+        );
+        updateDocument('clients', params.recipientId, updates);
+      }
+
+      if (params.category === 'birthday_wish' || params.category === 'birthday_month_offer') {
+        const clientObj = clients.find((c) => c.id === params.recipientId);
+        const clientUser = users.find(
+          (u) =>
+            u.associatedId === params.recipientId ||
+            (clientObj && u.email.toLowerCase() === clientObj.email.toLowerCase())
+        );
+        const targetUserId = clientUser?.id || params.recipientId;
+        const notifId = `NOTIF-BDAY-${params.category === 'birthday_wish' ? 'WISH' : 'OFFER'}-${params.recipientId}-${currentYear}`;
+        const notif: NotificationItem = {
+          id: notifId,
+          userId: targetUserId,
+          title:
+            params.category === 'birthday_wish'
+              ? `Happy Birthday, ${params.recipientName}!`
+              : `Your Birthday Month Offer is Here${params.promoCode ? ` (${params.promoCode})` : ''}`,
+          message: params.messageText,
+          type: 'system',
+          category: 'general',
+          read: false,
+          timestamp: nowIso,
+          actionUrl: params.waUrl,
+        };
+        setNotifications((prev) => (prev.some((n) => n.id === notifId) ? prev : [notif, ...prev]));
+        setDocument('notifications', notifId, notif);
+      }
+    }
+  };
+
+  const sendWhatsAppMessageAction = async (params: {
+    recipientType: 'lead' | 'client';
+    recipientId: string;
+    recipientName: string;
+    phoneNumber: string;
+    category: WhatsAppMessageCategory;
+    messageText: string;
+    promoCode?: string;
+    useTemplate?: boolean;
+    templateName?: string;
+    languageCode?: string;
+  }): Promise<{
+    success: boolean;
+    missingCredentials?: boolean;
+    waMeUrl: string;
+    message: string;
+    log: WhatsAppMessageLog;
+  }> => {
+    const apiResult = await sendWhatsAppViaApi({
+      to: params.phoneNumber,
+      message: params.messageText,
+      defaultCountryCode: settings.whatsappDefaultCountryCode || '971',
+      phoneNumberId: settings.whatsappPhoneNumberId,
+      accessToken: settings.whatsappAccessToken,
+      useTemplate: params.useTemplate,
+      templateName: params.templateName,
+      languageCode: params.languageCode,
+    });
+
+    const nowIso = new Date().toISOString();
+    const newLog: WhatsAppMessageLog = {
+      id: `WA-LOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      recipientType: params.recipientType,
+      recipientId: params.recipientId,
+      recipientName: params.recipientName,
+      phoneNumber: apiResult.phoneDigits ? `+${apiResult.phoneDigits}` : params.phoneNumber,
+      category: params.category,
+      messageText: params.messageText,
+      promoCode: params.promoCode,
+      deliveryMethod: 'whatsapp_cloud_api',
+      status: apiResult.success ? 'Sent' : 'Failed',
+      apiMessageId: apiResult.apiMessageId,
+      errorMessage: apiResult.success ? undefined : apiResult.message,
+      sentAt: nowIso,
+      sentByUserId: currentUser?.id || 'USR-ADMIN-1',
+      sentByUserName: currentUser?.name || 'Admin',
+    };
+
+    setWhatsappLogs((prev) => [newLog, ...prev]);
+    setDocument('whatsappLogs', newLog.id, newLog);
+
+    if (apiResult.success) {
+      applyBirthdayAndContactTracking({
+        recipientType: params.recipientType,
+        recipientId: params.recipientId,
+        recipientName: params.recipientName,
+        category: params.category,
+        messageText: params.messageText,
+        promoCode: params.promoCode,
+        waUrl: apiResult.waMeUrl,
+      });
+      logAudit(
+        'SEND_WHATSAPP_API',
+        `Sent WhatsApp (${params.category}) via Cloud API to ${params.recipientName} (${newLog.phoneNumber})${params.promoCode ? ` with code ${params.promoCode}` : ''}.`
+      );
+    } else {
+      logAudit(
+        'SEND_WHATSAPP_FAILED',
+        `WhatsApp API send failed for ${params.recipientName} (${params.phoneNumber}): ${apiResult.message}`
+      );
+    }
+
+    return {
+      success: apiResult.success,
+      missingCredentials: apiResult.missingCredentials,
+      waMeUrl: apiResult.waMeUrl,
+      message: apiResult.message,
+      log: newLog,
+    };
+  };
+
+  const recordWhatsAppWebFallback = (params: {
+    recipientType: 'lead' | 'client';
+    recipientId: string;
+    recipientName: string;
+    phoneNumber: string;
+    category: WhatsAppMessageCategory;
+    messageText: string;
+    promoCode?: string;
+  }): WhatsAppMessageLog => {
+    const nowIso = new Date().toISOString();
+    const newLog: WhatsAppMessageLog = {
+      id: `WA-LOG-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      recipientType: params.recipientType,
+      recipientId: params.recipientId,
+      recipientName: params.recipientName,
+      phoneNumber: params.phoneNumber,
+      category: params.category,
+      messageText: params.messageText,
+      promoCode: params.promoCode,
+      deliveryMethod: 'whatsapp_web_fallback',
+      status: 'Opened WhatsApp',
+      sentAt: nowIso,
+      sentByUserId: currentUser?.id || 'USR-ADMIN-1',
+      sentByUserName: currentUser?.name || 'Admin',
+    };
+
+    setWhatsappLogs((prev) => [newLog, ...prev]);
+    setDocument('whatsappLogs', newLog.id, newLog);
+
+    applyBirthdayAndContactTracking({
+      recipientType: params.recipientType,
+      recipientId: params.recipientId,
+      recipientName: params.recipientName,
+      category: params.category,
+      messageText: params.messageText,
+      promoCode: params.promoCode,
+    });
+
+    logAudit(
+      'SEND_WHATSAPP_WEB',
+      `Opened WhatsApp Web dispatch (${params.category}) for ${params.recipientName} (${params.phoneNumber})${params.promoCode ? ` with code ${params.promoCode}` : ''}.`
+    );
+
+    return newLog;
+  };
+
   const resetToCleanProductionData = () => {
     try {
       localStorage.removeItem('waiter_walk_ptms_clean_prod_v2');
@@ -3827,6 +5648,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSubscriptions([]);
     setSavedCards([]);
     setNotifications([]);
+    setLeads([]);
+    setWhatsappLogs([]);
+    setPackageChangeHistory([]);
     setPromoCodes(initialPromoCodes);
     setSettings(initialSettings);
     setAuditLogs([
@@ -3864,6 +5688,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         settings,
         slides,
         promoCodes,
+        leads,
+        whatsappLogs,
+        packageChangeHistory,
       },
       null,
       2
@@ -3891,6 +5718,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (data.settings) setSettings((prev) => ({ ...prev, ...data.settings }));
       if (Array.isArray(data.slides)) setSlides(data.slides);
       if (Array.isArray(data.promoCodes)) setPromoCodes(data.promoCodes);
+      if (Array.isArray(data.leads)) setLeads(data.leads);
+      if (Array.isArray(data.whatsappLogs)) setWhatsappLogs(data.whatsappLogs);
+      if (Array.isArray(data.packageChangeHistory)) setPackageChangeHistory(data.packageChangeHistory);
 
       logAudit(
         'DATABASE_IMPORTED',
@@ -3915,6 +5745,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         trainers,
         packageDefinitions,
         clientPackages,
+        packageChangeHistory,
         bookings,
         transactions,
         payments,
@@ -3934,6 +5765,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addClient,
         updateClient,
         deactivateClient,
+        deleteClientWithData,
         addTrainer,
         updateTrainer,
         savePackageDefinition,
@@ -3944,7 +5776,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         assignPaymentToClient,
         purchasePackage,
         createDuePackage,
+        upgradeOrDowngradePackage,
         switchClientPackage,
+        settlePendingPaymentByAdmin,
+        linkClientAsConvertedLead,
         logClientBodyMetric,
         payAndActivatePackage,
         createBooking,
@@ -3985,6 +5820,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         togglePromoCodeStatus,
         validatePromoCode,
         incrementPromoCodeUsage,
+        leads,
+        whatsappLogs,
+        addLead,
+        updateLead,
+        deleteLead,
+        convertLeadToClient,
+        ensureBirthdayMonthPromoCode,
+        sendWhatsAppMessageAction,
+        recordWhatsAppWebFallback,
         runSystemTests,
         testSuiteResults,
         resetToCleanProductionData,

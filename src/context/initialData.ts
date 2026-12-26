@@ -14,6 +14,9 @@ import {
   SavedCard,
   DashboardSlide,
   PromoCode,
+  Lead,
+  WhatsAppMessageLog,
+  PackageChangeHistory,
 } from '../types';
 import { formatDubaiDate } from '../utils/dubaiTime';
 
@@ -114,6 +117,11 @@ export const initialSubscriptions: SubscriptionRecord[] = [];
 // Clean: 0 dummy notifications
 export const initialNotifications: NotificationItem[] = [];
 
+// Clean: 0 dummy leads, WhatsApp API logs & package change history
+export const initialLeads: Lead[] = [];
+export const initialWhatsAppLogs: WhatsAppMessageLog[] = [];
+export const initialPackageChangeHistory: PackageChangeHistory[] = [];
+
 // Production audit log initialization
 export const initialAuditLogs: AuditLogItem[] = [
   {
@@ -137,6 +145,9 @@ export const initialSettings: SystemSettings = {
   defaultPackageValidityDays: 30,
   cancellationThresholdHours: 12,
   defaultSessionDurationMinutes: 60,
+  vatRatePercent: 5,
+  defaultCheckoutChargeAED: 0,
+  defaultCheckoutChargeLabel: 'Checkout & Registration Fee',
   stripePublishableKey: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_STRIPE_PUBLISHABLE_KEY ? import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY : '').trim(),
   stripeLivePublishableKey: (typeof import.meta !== 'undefined' && (import.meta.env?.VITE_STRIPE_LIVE_PUBLISHABLE_KEY || import.meta.env?.VITE_STRIPE_PUBLISHABLE_KEY) ? (import.meta.env.VITE_STRIPE_LIVE_PUBLISHABLE_KEY || import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY) : '').trim(),
   stripeSecretKey: (typeof import.meta !== 'undefined' && import.meta.env?.VITE_STRIPE_SECRET_KEY ? import.meta.env.VITE_STRIPE_SECRET_KEY : '').trim(),
@@ -144,6 +155,16 @@ export const initialSettings: SystemSettings = {
   stripeStatementDescriptor: 'WAITER WALK DUBAI',
   stripeMode: 'test',
   whatsappNotificationEnabled: true,
+  whatsappApiEnabled: false,
+  whatsappPhoneNumberId: '',
+  whatsappAccessToken: '',
+  whatsappApiVersion: 'v21.0',
+  whatsappDefaultCountryCode: '971',
+  birthdayOfferDiscountPercent: 15,
+  birthdayWishTemplate:
+    'Happy Birthday {name}! 🎉🎂 Wishing you a wonderful year ahead filled with health, energy, and strength! — {company}',
+  birthdayOfferTemplate:
+    'Happy Birthday Month {name}! 🎁 Celebrate your {month} birthday with an exclusive {discount}% OFF any personal training package at {company}! Use code {offerCode} during checkout before {validUntil}.',
   emailNotificationEnabled: true,
   clientPdfReceiptEnabled: true,
   paymentTermsAndConditions: `WAITER WALK FITNESS & WELLNESS LLC - DUBAI, UAE

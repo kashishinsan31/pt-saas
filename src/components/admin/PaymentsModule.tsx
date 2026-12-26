@@ -1,7 +1,13 @@
 import React, { useState } from 'react';
 import { useApp } from '../../context/AppContext';
-import { formatAED, formatReadableDate, formatDubaiTime } from '../../utils/dubaiTime';
+import {
+  formatAED,
+  formatReadableDate,
+  formatDubaiTime,
+  calculatePackageCheckoutBreakdown,
+} from '../../utils/dubaiTime';
 import { exportToCSV, exportToPDFPrint } from '../../utils/exportUtils';
+import { PaymentRecord } from '../../types';
 import {
   CreditCard,
   DollarSign,
@@ -15,10 +21,28 @@ import {
   Printer,
   X,
   RefreshCw,
+  Link2,
+  AlertTriangle,
+  TrendingUp,
+  TrendingDown,
 } from 'lucide-react';
 
 export const PaymentsModule: React.FC = () => {
-  const { payments, clients, packageDefinitions, purchasePackage, syncWithStripe, assignPaymentToClient } = useApp();
+  const {
+    payments,
+    clients,
+    leads,
+    packageDefinitions,
+    clientPackages,
+    settings,
+    purchasePackage,
+    upgradeOrDowngradePackage,
+    settlePendingPaymentByAdmin,
+    linkClientAsConvertedLead,
+    validatePromoCode,
+    syncWithStripe,
+    assignPaymentToClient,
+  } = useApp();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [methodFilter, setMethodFilter] = useState('ALL');
@@ -63,16 +87,153 @@ export const PaymentsModule: React.FC = () => {
   const [isRecordModalOpen, setIsRecordModalOpen] = useState(false);
   const [selectedClientId, setSelectedClientId] = useState(clients[0]?.id || '');
   const [selectedPackageDefId, setSelectedPackageDefId] = useState(packageDefinitions[0]?.id || '');
-  const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'Bank Transfer'>('Cash');
+  const [paymentMethod, setPaymentMethod] = useState<'Cash' | 'Bank Transfer' | 'Card'>('Cash');
+  const [offlineCheckoutChargesAED, setOfflineCheckoutChargesAED] = useState<string>(String(settings.defaultCheckoutChargeAED ?? 0));
+  const [offlineCheckoutChargesLabel, setOfflineCheckoutChargesLabel] = useState<string>(settings.defaultCheckoutChargeLabel || 'Checkout Fee');
+  const [offlineVatRatePercent, setOfflineVatRatePercent] = useState<string>(String(settings.vatRatePercent ?? 5));
+  const [offlinePromoCode, setOfflinePromoCode] = useState<string>('');
+  const [offlineNotes, setOfflineNotes] = useState<string>('');
+  const [offlineError, setOfflineError] = useState<string>('');
+
+  // Pending Payment Settlement Modal
+  const [settleTargetPay, setSettleTargetPay] = useState<PaymentRecord | null>(null);
+  const [settleMethod, setSettleMethod] = useState<'Cash' | 'Bank Transfer' | 'Card'>('Cash');
+  const [settleChargesAED, setSettleChargesAED] = useState<string>('0');
+  const [settleChargesLabel, setSettleChargesLabel] = useState<string>('Checkout Fee');
+  const [settleVatPercent, setSettleVatPercent] = useState<string>('5');
+  const [settleRef, setSettleRef] = useState<string>('');
+  const [settleNotes, setSettleNotes] = useState<string>('');
+
+  const openRecordModal = () => {
+    setSelectedClientId(clients[0]?.id || '');
+    setSelectedPackageDefId(packageDefinitions[0]?.id || '');
+    setPaymentMethod('Cash');
+    setOfflineCheckoutChargesAED(String(settings.defaultCheckoutChargeAED ?? 0));
+    setOfflineCheckoutChargesLabel(settings.defaultCheckoutChargeLabel || 'Checkout Fee');
+    setOfflineVatRatePercent(String(settings.vatRatePercent ?? 5));
+    setOfflinePromoCode('');
+    setOfflineNotes('');
+    setOfflineError('');
+    setIsRecordModalOpen(true);
+  };
+
+  const openSettleModal = (pay: PaymentRecord) => {
+    setSettleTargetPay(pay);
+    setSettleMethod('Cash');
+    setSettleChargesAED(String(pay.checkoutChargesAED ?? settings.defaultCheckoutChargeAED ?? 0));
+    setSettleChargesLabel(pay.checkoutChargesLabel || settings.defaultCheckoutChargeLabel || 'Checkout Fee');
+    setSettleVatPercent(String(pay.vatRatePercent ?? settings.vatRatePercent ?? 5));
+    setSettleRef('');
+    setSettleNotes('');
+  };
+
+  const handleConfirmSettle = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settleTargetPay) return;
+    const chargesNum = Math.max(0, Number(settleChargesAED) || 0);
+    const vatNum = Math.max(0, Number(settleVatPercent) || 0);
+    const res = settlePendingPaymentByAdmin(settleTargetPay.id, settleMethod, {
+      checkoutChargesAED: chargesNum,
+      ...(chargesNum > 0 ? { checkoutChargesLabel: settleChargesLabel.trim() || 'Checkout Fee' } : {}),
+      vatRatePercent: vatNum,
+      ...(settleRef.trim() ? { transactionReference: settleRef.trim() } : {}),
+      ...(settleNotes.trim() ? { notes: settleNotes.trim() } : {}),
+    });
+    setSyncFeedback({ success: res.success, message: res.message });
+    if (res.success) {
+      setSettleTargetPay(null);
+    }
+  };
 
   const handleRecordOfflinePayment = (e: React.FormEvent) => {
     e.preventDefault();
-    purchasePackage(selectedClientId, selectedPackageDefId, paymentMethod, false);
-    setIsRecordModalOpen(false);
+    setOfflineError('');
+    const client = clients.find((c) => c.id === selectedClientId);
+    const pkgDef = packageDefinitions.find((d) => d.id === selectedPackageDefId);
+    if (!client || !pkgDef) {
+      setOfflineError('Please select a valid client and package.');
+      return;
+    }
+
+    const chargesNum = Math.max(0, Number(offlineCheckoutChargesAED) || 0);
+    const vatNum = Math.max(0, Number(offlineVatRatePercent) || 0);
+    const promoClean = offlinePromoCode.trim().toUpperCase();
+    const promoCheck = promoClean ? validatePromoCode(promoClean, pkgDef.priceAED, pkgDef.id) : null;
+    if (promoClean && promoCheck && !promoCheck.isValid) {
+      setOfflineError(promoCheck.errorMessage || 'Invalid promo code.');
+      return;
+    }
+
+    const discountAmt = promoCheck?.isValid ? promoCheck.discountAmountAED : 0;
+    const breakdown = calculatePackageCheckoutBreakdown({
+      basePriceAED: pkgDef.priceAED,
+      discountAmountAED: discountAmt,
+      checkoutChargesAED: chargesNum,
+      vatRatePercent: vatNum,
+    });
+
+    const hasPriorPkg = clientPackages.some((p) => p.clientId === client.id);
+
+    const res = hasPriorPkg
+      ? upgradeOrDowngradePackage(client.id, pkgDef.id, {
+          activationMode: 'PAID',
+          paymentMethod,
+          carryOverCredits: true,
+          ...(promoClean ? { promoCode: promoClean, discountAmountAED: breakdown.discountAmountAED } : {}),
+          checkoutChargesAED: breakdown.checkoutChargesAED,
+          ...(chargesNum > 0 ? { checkoutChargesLabel: offlineCheckoutChargesLabel.trim() || 'Checkout Fee' } : {}),
+          vatRatePercent: breakdown.vatRatePercent,
+          ...(offlineNotes.trim() ? { notes: offlineNotes.trim() } : {}),
+        })
+      : purchasePackage(
+          client.id,
+          pkgDef.id,
+          paymentMethod,
+          false,
+          undefined,
+          false,
+          undefined,
+          {
+            ...(promoClean ? { discountCode: promoClean } : {}),
+            discountAmountAED: breakdown.discountAmountAED,
+            checkoutChargesAED: breakdown.checkoutChargesAED,
+            ...(chargesNum > 0 ? { checkoutChargesLabel: offlineCheckoutChargesLabel.trim() || 'Checkout Fee' } : {}),
+            vatRatePercent: breakdown.vatRatePercent,
+            vatAmountAED: breakdown.vatAmountAED,
+            totalAmountAED: breakdown.totalAmountAED,
+            allotmentType: 'ALLOTMENT',
+            ...(client.sourceLeadId ? { sourceLeadId: client.sourceLeadId } : {}),
+            ...(offlineNotes.trim() ? { notes: offlineNotes.trim() } : {}),
+          }
+        );
+
+    if (res.success) {
+      setSyncFeedback({ success: true, message: res.message });
+      setIsRecordModalOpen(false);
+    } else {
+      setOfflineError(res.message);
+    }
   };
 
   const handleExportCSV = () => {
-    const headers = ['Payment ID', 'Client Name', 'Package Name', 'Amount (AED)', 'Paid (AED)', 'Date', 'Time (GST)', 'Method', 'Status', 'Ref'];
+    const headers = [
+      'Payment ID',
+      'Client Name',
+      'Package Name',
+      'Allotment Type',
+      'Base (AED)',
+      'Discount (AED)',
+      'Checkout Charges (AED)',
+      'VAT %',
+      'VAT (AED)',
+      'Total (AED)',
+      'Paid (AED)',
+      'Date',
+      'Time (GST)',
+      'Method',
+      'Status',
+      'Ref',
+    ];
     const rows = payments.map((p) => {
       const client = clients.find((c) => c.id === p.clientId);
       const timeStr = formatDubaiTime((p as any).paidAt || (p as any).failedAt || p.createdAt);
@@ -80,6 +241,12 @@ export const PaymentsModule: React.FC = () => {
         p.id,
         client?.fullName || 'Client',
         p.packageName,
+        p.allotmentType || 'ALLOTMENT',
+        p.baseAmountAED ?? p.amountAED,
+        p.discountAmountAED ?? 0,
+        p.checkoutChargesAED ?? 0,
+        p.vatRatePercent ?? 5,
+        p.vatAmountAED ?? 0,
         p.amountAED,
         p.amountPaidAED,
         p.paymentDate,
@@ -102,13 +269,18 @@ export const PaymentsModule: React.FC = () => {
     const validityDays = matchedDef?.validityDays || 30;
     const badgeBg = pay.status === 'Paid' ? '#dcfce7' : pay.status === 'Failed' ? '#fee2e2' : '#fef3c7';
     const badgeFg = pay.status === 'Paid' ? '#166534' : pay.status === 'Failed' ? '#991b1b' : '#92400e';
+    const baseAmt = pay.baseAmountAED ?? pay.amountAED;
+    const discAmt = pay.discountAmountAED ?? 0;
+    const chargesAmt = pay.checkoutChargesAED ?? 0;
+    const vatPct = pay.vatRatePercent ?? 5;
+    const vatAmt = pay.vatAmountAED ?? 0;
 
     const receiptHtml = `
       <div style="border: 2px solid #1e3a8a; padding: 24px; border-radius: 12px; max-width: 600px; margin: 0 auto;">
         <div style="display: flex; justify-content: space-between; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px;">
           <div>
             <h2 style="margin: 0; color: #1e3a8a;">OFFICIAL PAYMENT RECEIPT</h2>
-            <p style="margin: 4px 0 0 0; font-size: 12px; color: #64748b;">Receipt ID: ${pay.id} • Stripe Ref: ${pay.transactionReference}</p>
+            <p style="margin: 4px 0 0 0; font-size: 12px; color: #64748b;">Receipt ID: ${pay.id} • Ref: ${pay.transactionReference}${pay.allotmentType ? ` • ${pay.allotmentType}` : ''}</p>
           </div>
           <div style="text-align: right;">
             <span style="background: ${badgeBg}; color: ${badgeFg}; padding: 4px 12px; border-radius: 9999px; font-weight: bold; font-size: 12px;">STATUS: ${pay.status.toUpperCase()}</span>
@@ -131,7 +303,7 @@ export const PaymentsModule: React.FC = () => {
           </div>
         </div>
 
-        <table style="width: 100%; margin-top: 24px; border-collapse: collapse;">
+        <table style="width: 100%; margin-top: 24px; border-collapse: collapse; font-size: 13px;">
           <thead>
             <tr style="background: #0f172a; color: white; text-align: left;">
               <th style="padding: 8px;">Description</th>
@@ -140,14 +312,28 @@ export const PaymentsModule: React.FC = () => {
           </thead>
           <tbody>
             <tr>
-              <td style="padding: 12px; border-bottom: 1px solid #e2e8f0;">${pay.packageName} (${validityDays}-Day Validity)</td>
-              <td style="padding: 12px; border-bottom: 1px solid #e2e8f0; text-align: right; font-weight: bold;">AED ${pay.amountAED.toLocaleString()}</td>
+              <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0;">${pay.packageName} (${validityDays}-Day Validity Base Price)</td>
+              <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; font-weight: bold;">AED ${baseAmt.toLocaleString()}</td>
+            </tr>
+            ${discAmt > 0 ? `
+            <tr>
+              <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; color: #166534;">Discount ${pay.discountCode ? `(${pay.discountCode})` : ''}</td>
+              <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #166534;">-AED ${discAmt.toLocaleString()}</td>
+            </tr>` : ''}
+            ${chargesAmt > 0 ? `
+            <tr>
+              <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; color: #3730a3;">${pay.checkoutChargesLabel || 'Checkout Charges'} (Separate from package)</td>
+              <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right; color: #3730a3;">+AED ${chargesAmt.toLocaleString()}</td>
+            </tr>` : ''}
+            <tr>
+              <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0;">UAE VAT (${vatPct}%)</td>
+              <td style="padding: 10px 8px; border-bottom: 1px solid #e2e8f0; text-align: right;">+AED ${vatAmt.toLocaleString()}</td>
             </tr>
           </tbody>
         </table>
 
         <div style="text-align: right; margin-top: 20px; font-size: 16px; font-weight: bold; color: #0f172a;">
-          TOTAL PAID: AED ${pay.amountPaidAED.toLocaleString()}
+          TOTAL INVOICE: AED ${pay.amountAED.toLocaleString()} &nbsp;|&nbsp; TOTAL PAID: AED ${pay.amountPaidAED.toLocaleString()}
         </div>
       </div>
     `;
@@ -223,7 +409,7 @@ export const PaymentsModule: React.FC = () => {
           </button>
 
           <button
-            onClick={() => setIsRecordModalOpen(true)}
+            onClick={openRecordModal}
             className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-md flex items-center space-x-2 transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" />
@@ -362,10 +548,48 @@ export const PaymentsModule: React.FC = () => {
                         )}
                       </td>
 
-                      <td className="py-3.5 px-4 font-semibold text-slate-800">{pay.packageName}</td>
+                      <td className="py-3.5 px-4">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold text-slate-800">{pay.packageName}</span>
+                          {pay.allotmentType && (
+                            <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${
+                              pay.allotmentType === 'UPGRADE'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : pay.allotmentType === 'DOWNGRADE'
+                                ? 'bg-amber-100 text-amber-800'
+                                : pay.allotmentType === 'RENEWAL'
+                                ? 'bg-purple-100 text-purple-800'
+                                : 'bg-blue-100 text-blue-800'
+                            }`}>
+                              {pay.allotmentType}
+                            </span>
+                          )}
+                        </div>
+                        {pay.packageId && (
+                          <div className="text-[10px] text-slate-400 font-mono mt-0.5">Pkg: {pay.packageId}</div>
+                        )}
+                      </td>
 
                       <td className="py-3.5 px-4">
-                        <div className="font-black text-slate-900">{formatAED(pay.amountPaidAED)}</div>
+                        <div className="font-black text-slate-900">
+                          {formatAED(pay.status === 'Paid' ? pay.amountPaidAED : pay.amountAED)}
+                        </div>
+                        <div className="text-[10px] text-slate-500 space-y-0.5 mt-0.5">
+                          {pay.baseAmountAED !== undefined && <div>Base: {formatAED(pay.baseAmountAED)}</div>}
+                          {(pay.discountAmountAED || 0) > 0 && (
+                            <div className="text-emerald-700">Disc: -{formatAED(pay.discountAmountAED || 0)}</div>
+                          )}
+                          {(pay.checkoutChargesAED || 0) > 0 && (
+                            <div className="text-indigo-700">
+                              {pay.checkoutChargesLabel || 'Charges'}: +{formatAED(pay.checkoutChargesAED || 0)}
+                            </div>
+                          )}
+                          {pay.vatAmountAED !== undefined && (
+                            <div className="text-blue-700">
+                              VAT ({pay.vatRatePercent ?? 5}%): +{formatAED(pay.vatAmountAED)}
+                            </div>
+                          )}
+                        </div>
                       </td>
 
                       <td className="py-3.5 px-4">
@@ -415,13 +639,24 @@ export const PaymentsModule: React.FC = () => {
                       </td>
 
                       <td className="py-3.5 px-4 text-right">
-                        <button
-                          onClick={() => printReceipt(pay.id)}
-                          className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded text-[10px] inline-flex items-center space-x-1"
-                        >
-                          <Printer className="w-3 h-3 text-slate-600" />
-                          <span>Receipt</span>
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {pay.status === 'Pending' && !isUnmatched && (
+                            <button
+                              type="button"
+                              onClick={() => openSettleModal(pay)}
+                              className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded text-[10px] cursor-pointer"
+                            >
+                              Collect & Activate
+                            </button>
+                          )}
+                          <button
+                            onClick={() => printReceipt(pay.id)}
+                            className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold rounded text-[10px] inline-flex items-center space-x-1 cursor-pointer"
+                          >
+                            <Printer className="w-3 h-3 text-slate-600" />
+                            <span>Receipt</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -432,79 +667,427 @@ export const PaymentsModule: React.FC = () => {
         </div>
       </div>
 
-      {/* Record Cash / Bank Payment Modal */}
-      {isRecordModalOpen && (
-        <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 border border-slate-200">
-            <div className="flex justify-between items-center pb-3 border-b border-slate-100 mb-4">
-              <h3 className="font-bold text-slate-900 text-base">Record Cash or Bank Payment</h3>
-              <button onClick={() => setIsRecordModalOpen(false)} className="text-slate-400">
-                <X className="w-5 h-5" />
-              </button>
+      {/* Record Cash / Bank / Card Payment Modal */}
+      {isRecordModalOpen && (() => {
+        const targetClient = clients.find((c) => c.id === selectedClientId);
+        const targetDef = packageDefinitions.find((p) => p.id === selectedPackageDefId);
+        const clientHasPriorPkg = targetClient ? clientPackages.some((p) => p.clientId === targetClient.id) : false;
+        const leadVerified = targetClient
+          ? Boolean(
+              targetClient.sourceLeadId ||
+                leads.some(
+                  (l) =>
+                    l.stage === 'Converted' &&
+                    (l.convertedClientId === targetClient.id ||
+                      (targetClient.email && l.email && l.email.toLowerCase() === targetClient.email.toLowerCase()))
+                )
+            )
+          : false;
+
+        const currentPkg = targetClient
+          ? clientPackages.find((p) => p.clientId === targetClient.id && p.status === 'Active') ||
+            clientPackages.find((p) => p.clientId === targetClient.id)
+          : null;
+        const prevDef = packageDefinitions.find((d) => d.id === currentPkg?.packageDefinitionId);
+        const prevBase = currentPkg?.basePriceAED ?? prevDef?.priceAED ?? 0;
+
+        const autoChangeType =
+          clientHasPriorPkg && targetDef
+            ? targetDef.priceAED > prevBase || (targetDef.priceAED === prevBase && targetDef.sessionCount >= (prevDef?.sessionCount ?? 0))
+              ? 'UPGRADE'
+              : 'DOWNGRADE'
+            : null;
+
+        const chargesNum = Math.max(0, Number(offlineCheckoutChargesAED) || 0);
+        const vatNum = Math.max(0, Number(offlineVatRatePercent) || 0);
+        const promoClean = offlinePromoCode.trim().toUpperCase();
+        const promoCheck = promoClean && targetDef ? validatePromoCode(promoClean, targetDef.priceAED, targetDef.id) : null;
+        const discountAmt = promoCheck?.isValid ? promoCheck.discountAmountAED : 0;
+        const breakdown = targetDef
+          ? calculatePackageCheckoutBreakdown({
+              basePriceAED: targetDef.priceAED,
+              discountAmountAED: discountAmt,
+              checkoutChargesAED: chargesNum,
+              vatRatePercent: vatNum,
+            })
+          : null;
+
+        return (
+          <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full p-6 border border-slate-200 max-h-[92vh] overflow-y-auto">
+              <div className="flex justify-between items-center pb-3 border-b border-slate-100 mb-4">
+                <div>
+                  <h3 className="font-bold text-slate-900 text-base">
+                    {clientHasPriorPkg ? `Record ${autoChangeType || 'Upgrade/Downgrade'} Payment` : 'Record Initial Allotment Payment'}
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {clientHasPriorPkg
+                      ? 'Client has existing package history — routed as Upgrade/Downgrade with full ledger sync.'
+                      : 'Initial package allotment requires a Converted Lead and itemizes VAT + checkout charges.'}
+                  </p>
+                </div>
+                <button onClick={() => setIsRecordModalOpen(false)} className="text-slate-400 cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleRecordOfflinePayment} className="space-y-4 text-xs">
+                {offlineError && (
+                  <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-800 font-semibold">
+                    {offlineError}
+                  </div>
+                )}
+
+                <div>
+                  <label className="block font-bold text-slate-700 uppercase mb-1">Select Client</label>
+                  <select
+                    value={selectedClientId}
+                    onChange={(e) => {
+                      setSelectedClientId(e.target.value);
+                      setOfflineError('');
+                    }}
+                    className="w-full p-2.5 border border-slate-300 rounded-lg bg-white font-semibold"
+                  >
+                    {clients.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.fullName} ({c.communityName}) {clientPackages.some((p) => p.clientId === c.id) ? '— Upgrade/Downgrade Only' : '— Initial Allotment'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {targetClient && !clientHasPriorPkg && !leadVerified && (
+                  <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 space-y-2">
+                    <div className="font-bold text-amber-950 flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span>Converted Lead Link Required First</span>
+                    </div>
+                    <p className="text-[11px] text-amber-800">
+                      Initial package allotment is allowed only after a lead is converted into a client.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const linkRes = linkClientAsConvertedLead(targetClient.id);
+                        setSyncFeedback({ success: linkRes.success, message: linkRes.message });
+                        setOfflineError('');
+                      }}
+                      className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>Link as Converted Lead</span>
+                    </button>
+                  </div>
+                )}
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block font-bold text-slate-700 uppercase">
+                      {clientHasPriorPkg ? 'Target Upgrade / Downgrade Package' : 'Initial Package'}
+                    </label>
+                    {autoChangeType && (
+                      <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase inline-flex items-center gap-1 ${
+                        autoChangeType === 'UPGRADE' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                      }`}>
+                        {autoChangeType === 'UPGRADE' ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
+                        <span>{autoChangeType}</span>
+                      </span>
+                    )}
+                  </div>
+                  <select
+                    value={selectedPackageDefId}
+                    onChange={(e) => setSelectedPackageDefId(e.target.value)}
+                    className="w-full p-2.5 border border-slate-300 rounded-lg bg-white font-semibold"
+                  >
+                    {packageDefinitions.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.sessionCount} sessions • Base {formatAED(p.priceAED)})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">
+                      Checkout Charges (AED)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={offlineCheckoutChargesAED}
+                      onChange={(e) => setOfflineCheckoutChargesAED(e.target.value)}
+                      className="w-full p-2 border border-slate-300 rounded-lg font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">
+                      VAT Rate (%)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      value={offlineVatRatePercent}
+                      onChange={(e) => setOfflineVatRatePercent(e.target.value)}
+                      className="w-full p-2 border border-slate-300 rounded-lg font-bold"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">
+                      Checkout Charge Label
+                    </label>
+                    <input
+                      type="text"
+                      value={offlineCheckoutChargesLabel}
+                      onChange={(e) => setOfflineCheckoutChargesLabel(e.target.value)}
+                      className="w-full p-2 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">
+                      Promo Code (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={offlinePromoCode}
+                      onChange={(e) => setOfflinePromoCode(e.target.value.toUpperCase())}
+                      placeholder="WELCOME10"
+                      className="w-full p-2 border border-slate-300 rounded-lg font-mono uppercase"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">Payment Method</label>
+                    <select
+                      value={paymentMethod}
+                      onChange={(e) => setPaymentMethod(e.target.value as any)}
+                      className="w-full p-2 border border-slate-300 rounded-lg bg-white font-semibold"
+                    >
+                      <option value="Cash">Cash</option>
+                      <option value="Bank Transfer">Bank Transfer (Emirates NBD)</option>
+                      <option value="Card">Card Terminal / POS</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">Receipt Note (Optional)</label>
+                    <input
+                      type="text"
+                      value={offlineNotes}
+                      onChange={(e) => setOfflineNotes(e.target.value)}
+                      placeholder="Bank ref or receipt #..."
+                      className="w-full p-2 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                {breakdown && (
+                  <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3 space-y-1 text-[11px]">
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">Package Base Price:</span>
+                      <span className="font-bold text-slate-900">{formatAED(breakdown.basePriceAED)}</span>
+                    </div>
+                    {breakdown.discountAmountAED > 0 && (
+                      <div className="flex justify-between text-emerald-700">
+                        <span>Promo Discount ({promoClean}):</span>
+                        <span>-{formatAED(breakdown.discountAmountAED)}</span>
+                      </div>
+                    )}
+                    {breakdown.checkoutChargesAED > 0 && (
+                      <div className="flex justify-between text-indigo-800">
+                        <span>+ {offlineCheckoutChargesLabel || 'Checkout Charges'}:</span>
+                        <span>+{formatAED(breakdown.checkoutChargesAED)}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between text-blue-800">
+                      <span>+ VAT ({breakdown.vatRatePercent}%):</span>
+                      <span>+{formatAED(breakdown.vatAmountAED)}</span>
+                    </div>
+                    <div className="flex justify-between font-black text-slate-900 pt-1 border-t border-blue-200 text-xs">
+                      <span>Total Collected:</span>
+                      <span className="text-blue-900">{formatAED(breakdown.totalAmountAED)}</span>
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-2 flex justify-end space-x-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsRecordModalOpen(false)}
+                    className="px-4 py-2 border border-slate-300 rounded-lg text-slate-700 font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!clientHasPriorPkg && !leadVerified}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-lg font-bold cursor-pointer"
+                  >
+                    {clientHasPriorPkg ? 'Record & Apply Upgrade/Downgrade' : 'Record Payment & Allot Package'}
+                  </button>
+                </div>
+              </form>
             </div>
-
-            <form onSubmit={handleRecordOfflinePayment} className="space-y-4 text-xs">
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">Select Client</label>
-                <select
-                  value={selectedClientId}
-                  onChange={(e) => setSelectedClientId(e.target.value)}
-                  className="w-full p-2.5 border border-slate-300 rounded-lg bg-white"
-                >
-                  {clients.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.fullName} ({c.communityName})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">Package Purchased</label>
-                <select
-                  value={selectedPackageDefId}
-                  onChange={(e) => setSelectedPackageDefId(e.target.value)}
-                  className="w-full p-2.5 border border-slate-300 rounded-lg bg-white"
-                >
-                  {packageDefinitions.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.sessionCount} sessions • AED {p.priceAED})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">Payment Method</label>
-                <select
-                  value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value as any)}
-                  className="w-full p-2.5 border border-slate-300 rounded-lg bg-white"
-                >
-                  <option value="Cash">Cash</option>
-                  <option value="Bank Transfer">Bank Transfer (Emirates NBD)</option>
-                </select>
-              </div>
-
-              <div className="pt-2 flex justify-end space-x-2">
-                <button
-                  type="button"
-                  onClick={() => setIsRecordModalOpen(false)}
-                  className="px-4 py-2 border border-slate-300 rounded-lg text-slate-700 font-semibold"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold"
-                >
-                  Record Payment & Allocate Credits
-                </button>
-              </div>
-            </form>
           </div>
-        </div>
-      )}
+        );
+      })()}
+
+      {/* Collect / Settle Pending Payment Modal */}
+      {settleTargetPay && (() => {
+        const settleClient = clients.find((c) => c.id === settleTargetPay.clientId);
+        const baseAmt = settleTargetPay.baseAmountAED ?? settleTargetPay.amountAED;
+        const discAmt = settleTargetPay.discountAmountAED ?? 0;
+        const chargesNum = Math.max(0, Number(settleChargesAED) || 0);
+        const vatNum = Math.max(0, Number(settleVatPercent) || 0);
+        const breakdown = calculatePackageCheckoutBreakdown({
+          basePriceAED: baseAmt,
+          discountAmountAED: discAmt,
+          checkoutChargesAED: chargesNum,
+          vatRatePercent: vatNum,
+        });
+
+        return (
+          <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 border border-slate-200">
+              <div className="flex justify-between items-center pb-3 border-b border-slate-100 mb-4">
+                <div>
+                  <h3 className="font-bold text-slate-900 text-base">Collect Pending Payment & Activate</h3>
+                  <p className="text-[11px] text-slate-500">
+                    {settleTargetPay.id} • {settleClient?.fullName || settleTargetPay.clientId} • {settleTargetPay.packageName}
+                  </p>
+                </div>
+                <button onClick={() => setSettleTargetPay(null)} className="text-slate-400 cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleConfirmSettle} className="space-y-3.5 text-xs">
+                <div>
+                  <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">Payment Method Received</label>
+                  <select
+                    value={settleMethod}
+                    onChange={(e) => setSettleMethod(e.target.value as any)}
+                    className="w-full p-2.5 border border-slate-300 rounded-lg bg-white font-semibold"
+                  >
+                    <option value="Cash">Cash</option>
+                    <option value="Bank Transfer">Bank Transfer</option>
+                    <option value="Card">Card POS Terminal</option>
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">Checkout Charges (AED)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={settleChargesAED}
+                      onChange={(e) => setSettleChargesAED(e.target.value)}
+                      className="w-full p-2 border border-slate-300 rounded-lg font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">VAT Rate (%)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      value={settleVatPercent}
+                      onChange={(e) => setSettleVatPercent(e.target.value)}
+                      className="w-full p-2 border border-slate-300 rounded-lg font-bold"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">Checkout Charge Label</label>
+                  <input
+                    type="text"
+                    value={settleChargesLabel}
+                    onChange={(e) => setSettleChargesLabel(e.target.value)}
+                    className="w-full p-2 border border-slate-300 rounded-lg"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">Transaction Ref (Optional)</label>
+                    <input
+                      type="text"
+                      value={settleRef}
+                      onChange={(e) => setSettleRef(e.target.value)}
+                      placeholder="Receipt # / Transfer ID"
+                      className="w-full p-2 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1 text-[10px]">Notes (Optional)</label>
+                    <input
+                      type="text"
+                      value={settleNotes}
+                      onChange={(e) => setSettleNotes(e.target.value)}
+                      placeholder="Collected at reception..."
+                      className="w-full p-2 border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+
+                <div className="bg-emerald-50/80 border border-emerald-200 rounded-xl p-3 space-y-1 text-[11px]">
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">Base Price:</span>
+                    <span className="font-bold">{formatAED(breakdown.basePriceAED)}</span>
+                  </div>
+                  {breakdown.discountAmountAED > 0 && (
+                    <div className="flex justify-between text-emerald-700">
+                      <span>Discount:</span>
+                      <span>-{formatAED(breakdown.discountAmountAED)}</span>
+                    </div>
+                  )}
+                  {breakdown.checkoutChargesAED > 0 && (
+                    <div className="flex justify-between text-indigo-800">
+                      <span>+ {settleChargesLabel || 'Checkout Charges'}:</span>
+                      <span>+{formatAED(breakdown.checkoutChargesAED)}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-blue-800">
+                    <span>+ VAT ({breakdown.vatRatePercent}%):</span>
+                    <span>+{formatAED(breakdown.vatAmountAED)}</span>
+                  </div>
+                  <div className="flex justify-between font-black text-slate-900 pt-1 border-t border-emerald-200 text-xs">
+                    <span>Total to Collect & Activate:</span>
+                    <span className="text-emerald-900">{formatAED(breakdown.totalAmountAED)}</span>
+                  </div>
+                </div>
+
+                <div className="pt-2 flex justify-end space-x-2">
+                  <button
+                    type="button"
+                    onClick={() => setSettleTargetPay(null)}
+                    className="px-4 py-2 border border-slate-300 rounded-lg text-slate-700 font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold cursor-pointer"
+                  >
+                    Mark Paid & Activate Plan
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };
